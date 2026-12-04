@@ -425,11 +425,12 @@ async fn ws_loop(
 
                         if let WebSocketServerboundMessage::Stats(StreamStatsServerboundMessage::Ping(id)) =
                             message
-                        {
-                            send_ws_message(&mut ws_sender, WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::Pong {
+                            && !send_ws_message(&mut ws_sender, WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::Pong {
                                 id,
                                 relay_time_us: clock.now_us() as f64,
-                            }));
+                            }))
+                        {
+                            break;
                         }
                     }
                     Message::Pong(bytes) => {
@@ -457,7 +458,11 @@ fn send_ws_message(
 ) -> bool {
     trace!(message = ?message, "sending text message to client");
 
-    if sender.capacity() <= WS_CONTROL_QUEUE_CAPACITY {
+    let droppable = matches!(
+        message,
+        WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayStats(_))
+    );
+    if droppable && sender.capacity() <= WS_CONTROL_QUEUE_CAPACITY {
         trace!("dropping web socket telemetry because media congested the queue");
         return false;
     }
