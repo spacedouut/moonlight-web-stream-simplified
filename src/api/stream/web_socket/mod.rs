@@ -44,9 +44,11 @@ const REBASE_AFTER: Duration = Duration::from_millis(500);
 /// After resuming, the idr itself briefly raises the delay, so only severe delay drops video again.
 const RESUME_GRACE: Duration = Duration::from_millis(300);
 /// Media is real-time data; a longer queue only adds latency and memory use.
-const WS_SEND_QUEUE_CAPACITY: usize = 16;
-/// Queue slots media may not consume, keeping control packets deliverable when video congests the queue.
-const WS_CONTROL_QUEUE_RESERVE: usize = 4;
+const WS_MEDIA_QUEUE_CAPACITY: usize = 16;
+/// Small control-only queue slots that media may not consume. Control packets are tiny,
+/// so this adds little memory while keeping state changes deliverable when media congests the queue.
+const WS_CONTROL_QUEUE_CAPACITY: usize = 8;
+const WS_SEND_QUEUE_CAPACITY: usize = WS_MEDIA_QUEUE_CAPACITY + WS_CONTROL_QUEUE_CAPACITY;
 
 mod delay_controller;
 
@@ -224,7 +226,7 @@ async fn ws_loop(
                             continue;
                         }
 
-                        if ws_sender.capacity() <= WS_CONTROL_QUEUE_RESERVE {
+                        if ws_sender.capacity() <= WS_CONTROL_QUEUE_CAPACITY {
                             trace!("dropping audio packet because media filled the web socket queue");
                             continue;
                         }
@@ -296,7 +298,7 @@ async fn ws_loop(
                             continue;
                         }
 
-                        if ws_sender.capacity() <= WS_CONTROL_QUEUE_RESERVE {
+                        if ws_sender.capacity() <= WS_CONTROL_QUEUE_CAPACITY {
                             telemetry.on_backlog_drop();
                             dropping_video_since.get_or_insert(now);
                             continue;
@@ -337,9 +339,10 @@ async fn ws_loop(
                         match ws_sender.try_send(WsData::Bytes(buffer.into())) {
                             Ok(()) => {}
                             Err(TrySendError::Full(_)) => {
-                                // Host control events are controller feedback; dropping one is
-                                // preferable to tearing down an otherwise healthy stream.
-                                trace!("dropping control packet because the web socket queue is full");
+                                // Control packets are stateful and ordered. If even their reserved
+                                // queue is full, closing is safer than silently losing one.
+                                warn!("web socket control queue is full");
+                                break;
                             }
                             Err(TrySendError::Closed(_)) => break,
                         }
