@@ -86,7 +86,7 @@ export class OpenH264DecoderPipe implements DataVideoRenderer {
         this.lastDuration = unit.timestampMicroseconds
 
         try {
-            this.decoder?.decode(new Uint8Array(unit.data))
+            this.decoder?.decode(unit.data)
         } catch (e: any) {
             console.error(e)
             this.logger?.debug(`Error whilst decoding frame using h264: ${"toString" in e && typeof e.toString == "function" ? e.toString() : e}`, { type: "fatalDescription" })

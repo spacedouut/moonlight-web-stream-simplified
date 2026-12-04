@@ -181,6 +181,9 @@ class ViewerApp implements Component {
 
     private hasShownFullscreenEscapeWarning = false
 
+    private touchUpdateFrame: number | null = null
+    private gamepadUpdateFrame: number | null = null
+
     constructor(api: Api, hostId: number, appId: number, options?: Partial<Settings>) {
         this.api = api
         this.hostId = hostId
@@ -259,6 +262,10 @@ class ViewerApp implements Component {
             this.stream.onVisibilityChanged(visible)
         })
 
+        window.visualViewport?.addEventListener("resize", this.onViewportChange)
+        window.visualViewport?.addEventListener("scroll", this.onViewportChange)
+        window.addEventListener("resize", this.onViewportChange)
+
         // When the page gets destroyed
         window.addEventListener("beforeunload", async () => {
             // Stop the current stream
@@ -312,10 +319,6 @@ class ViewerApp implements Component {
         this.stream.addInfoListener(connectionInfoListener)
         showModal(connectionInfo)
 
-        // Start animation frame loop
-        this.onTouchUpdate()
-        this.onGamepadUpdate()
-
         this.stream.getInput().addScreenKeyboardVisibleEvent(this.onScreenKeyboardSetVisible.bind(this))
 
         this.stream.mount(this.div)
@@ -345,6 +348,7 @@ class ViewerApp implements Component {
             document.title = `Streaming ${appName} on ${hostName ?? `host ${this.hostId}`}`
         } else if (data.type == "connectionComplete") {
             this.sidebar.onCapabilitiesChange(data.capabilities)
+            this.scheduleGamepadUpdate()
 
             this.armFullscreenOnNextInteraction()
         } else if (data.type == "streamEnded") {
@@ -419,6 +423,7 @@ class ViewerApp implements Component {
                 screenKeyboard.hide()
             }
         }
+        this.updateKeyboardViewportVideoOffset()
     }
 
     // Input
@@ -527,6 +532,7 @@ class ViewerApp implements Component {
 
         event.preventDefault()
         this.stream.getInput().onMouseMove(event, this.getStreamRect())
+        this.renderLocalTouchCursor()
 
         event.stopPropagation()
     }
@@ -554,6 +560,7 @@ class ViewerApp implements Component {
 
         event.preventDefault()
         this.stream.getInput().onTouchStart(event, this.getStreamRect())
+        this.scheduleTouchUpdate()
 
         event.stopPropagation()
     }
@@ -588,12 +595,22 @@ class ViewerApp implements Component {
 
         event.stopPropagation()
     }
+    private boundOnTouchUpdate = this.onTouchUpdate.bind(this)
+    private scheduleTouchUpdate() {
+        if (this.touchUpdateFrame == null) {
+            this.touchUpdateFrame = window.requestAnimationFrame(this.boundOnTouchUpdate)
+        }
+    }
     onTouchUpdate() {
-        window.requestAnimationFrame(this.onTouchUpdate.bind(this))
+        this.touchUpdateFrame = null
 
         this.stream.getInput().onTouchUpdate(this.getStreamRect())
         this.updateKeyboardViewportVideoOffset()
         this.renderLocalTouchCursor()
+
+        if (this.stream.getInput().hasActiveTouches()) {
+            this.scheduleTouchUpdate()
+        }
     }
     onTouchMove(event: TouchEvent) {
         if (this.pendingAutoFullscreenTouchGesture) {
@@ -604,6 +621,7 @@ class ViewerApp implements Component {
 
         event.preventDefault()
         this.stream.getInput().onTouchMove(event, this.getStreamRect())
+        this.scheduleTouchUpdate()
 
         event.stopPropagation()
     }
@@ -614,14 +632,25 @@ class ViewerApp implements Component {
     }
     onGamepadAdd(gamepad: Gamepad) {
         this.stream.getInput().onGamepadConnect(gamepad)
+        this.scheduleGamepadUpdate()
     }
     onGamepadDisconnect(event: GamepadEvent) {
         this.stream.getInput().onGamepadDisconnect(event)
     }
+    private boundOnGamepadUpdate = this.onGamepadUpdate.bind(this)
+    private scheduleGamepadUpdate() {
+        if (this.gamepadUpdateFrame == null && this.stream.getInput().hasGamepads()) {
+            this.gamepadUpdateFrame = window.requestAnimationFrame(this.boundOnGamepadUpdate)
+        }
+    }
     onGamepadUpdate() {
-        window.requestAnimationFrame(this.onGamepadUpdate.bind(this))
+        this.gamepadUpdateFrame = null
 
         this.stream.getInput().onGamepadUpdate()
+
+        if (this.stream.getInput().hasGamepads()) {
+            this.scheduleGamepadUpdate()
+        }
     }
 
     // Fullscreen
@@ -780,6 +809,11 @@ class ViewerApp implements Component {
         } else {
             setSidebar(this.sidebar)
         }
+    }
+
+    private onViewportChange = () => {
+        this.updateKeyboardViewportVideoOffset()
+        this.renderLocalTouchCursor()
     }
 
     private renderLocalTouchCursor() {

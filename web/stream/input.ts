@@ -986,6 +986,10 @@ export class StreamInput {
         return this.touchMouseAction
     }
 
+    hasActiveTouches(): boolean {
+        return this.touchTracker.size > 0
+    }
+
     // -- Controller
     // Wait for stream to connect and then send controllers
     private bufferedControllers: Array<number> = []
@@ -1015,6 +1019,10 @@ export class StreamInput {
     // TODO: look at the controller code again
     private gamepads: Array<{ gamepadIndex: number, oldState: GamepadState } | null> = []
     private gamepadRumbleInterval: number | null = null
+
+    hasGamepads(): boolean {
+        return this.gamepads.some(gamepad => gamepad != null)
+    }
 
     onGamepadConnect(gamepad: Gamepad) {
         if (!this.connected) {
@@ -1097,6 +1105,11 @@ export class StreamInput {
             }
 
             this.gamepads[index] = null
+        }
+
+        if (!this.hasGamepads() && this.gamepadRumbleInterval != null) {
+            window.clearInterval(this.gamepadRumbleInterval)
+            this.gamepadRumbleInterval = null
         }
     }
 

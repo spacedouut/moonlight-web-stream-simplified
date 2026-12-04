@@ -38,7 +38,7 @@ export class DepacketizeVideoPipe implements DataPipe {
             return
         }
         const timestamp = header.timestampUs
-        const data = buffer.slice(VIDEO_FRAME_HEADER_LENGTH)
+        const data = buffer.subarray(VIDEO_FRAME_HEADER_LENGTH)
         currentTelemetry()?.onFrameReceived(header, data.length)
 
         // The u32 timestamp wraps (~71 min of microseconds) and resets on
