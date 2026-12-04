@@ -307,7 +307,9 @@ impl VideoChannel {
                 // This function seems cancel safe
                 result = track.poll() => {
                     let Some(event) = result else {
-                        continue;
+                        // A closed track has no more RTCP events. Returning lets the
+                        // main relay loop clean up instead of spinning forever.
+                        return Err(AppError::StreamClosed);
                     };
 
                     if let TrackLocalEvent::OnRtcpPacket(packets) = event {
