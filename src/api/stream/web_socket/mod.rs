@@ -45,10 +45,13 @@ const REBASE_AFTER: Duration = Duration::from_millis(500);
 const RESUME_GRACE: Duration = Duration::from_millis(300);
 /// Media is real-time data; a longer queue only adds latency and memory use.
 const WS_MEDIA_QUEUE_CAPACITY: usize = 16;
-/// Small control-only queue slots that media may not consume. Control packets are tiny,
-/// so this adds little memory while keeping state changes deliverable when media congests the queue.
-const WS_CONTROL_QUEUE_CAPACITY: usize = 8;
-const WS_SEND_QUEUE_CAPACITY: usize = WS_MEDIA_QUEUE_CAPACITY + WS_CONTROL_QUEUE_CAPACITY;
+/// Telemetry is useful for adaptation, but must not crowd out control packets.
+const WS_TELEMETRY_QUEUE_CAPACITY: usize = 4;
+/// Small control-only queue slots. Control packets are tiny, so this adds little
+/// memory while keeping state changes deliverable when media congests the queue.
+const WS_CONTROL_QUEUE_CAPACITY: usize = 4;
+const WS_SEND_QUEUE_CAPACITY: usize =
+    WS_MEDIA_QUEUE_CAPACITY + WS_TELEMETRY_QUEUE_CAPACITY + WS_CONTROL_QUEUE_CAPACITY;
 
 mod delay_controller;
 
@@ -226,7 +229,7 @@ async fn ws_loop(
                             continue;
                         }
 
-                        if ws_sender.capacity() <= WS_CONTROL_QUEUE_CAPACITY {
+                        if ws_sender.capacity() <= WS_TELEMETRY_QUEUE_CAPACITY + WS_CONTROL_QUEUE_CAPACITY {
                             trace!("dropping audio packet because media filled the web socket queue");
                             continue;
                         }
@@ -298,7 +301,7 @@ async fn ws_loop(
                             continue;
                         }
 
-                        if ws_sender.capacity() <= WS_CONTROL_QUEUE_CAPACITY {
+                        if ws_sender.capacity() <= WS_TELEMETRY_QUEUE_CAPACITY + WS_CONTROL_QUEUE_CAPACITY {
                             telemetry.on_backlog_drop();
                             dropping_video_since.get_or_insert(now);
                             continue;
@@ -352,15 +355,17 @@ async fn ws_loop(
             }
             // delay controller
             _ = ping_ticker.tick(), if !ws_stopped => {
-                let now = Instant::now();
-                let (ping_id, bytes) = delay_controller.next_ping();
+                if ws_sender.capacity() > WS_CONTROL_QUEUE_CAPACITY {
+                    let now = Instant::now();
+                    let (ping_id, bytes) = delay_controller.next_ping();
 
-                match ws_sender.try_send(WsData::Ping(bytes)) {
-                    Ok(()) => delay_controller.on_ping_sent(ping_id, now),
-                    Err(TrySendError::Full(_)) => {}
-                    Err(TrySendError::Closed(_)) => {
-                        warn!("failed to send ping");
-                        break;
+                    match ws_sender.try_send(WsData::Ping(bytes)) {
+                        Ok(()) => delay_controller.on_ping_sent(ping_id, now),
+                        Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Closed(_)) => {
+                            warn!("failed to send ping");
+                            break;
+                        }
                     }
                 }
             }
@@ -451,6 +456,11 @@ fn send_ws_message(
     message: WebSocketClientboundMessage,
 ) -> bool {
     trace!(message = ?message, "sending text message to client");
+
+    if sender.capacity() <= WS_CONTROL_QUEUE_CAPACITY {
+        trace!("dropping web socket telemetry because media congested the queue");
+        return false;
+    }
 
     let text = match serde_json::to_string(&message) {
         Ok(value) => value,
