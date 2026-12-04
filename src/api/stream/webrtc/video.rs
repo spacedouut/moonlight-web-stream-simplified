@@ -19,7 +19,7 @@ use rtc::{
     },
     rtp::{
         Header, Packet,
-        codec::{av1::Av1Payloader, h264::H264Payloader, h265::RTP_OUTBOUND_MTU},
+        codec::{av1::Av1Payloader, h265::RTP_OUTBOUND_MTU},
         packetizer::Payloader,
     },
     rtp_transceiver::{
@@ -30,18 +30,19 @@ use rtc::{
         },
     },
 };
-use tokio::{
-    select, spawn,
-    sync::mpsc::{UnboundedSender, unbounded_channel},
-};
+use tokio::{select, spawn, sync::mpsc};
 use tracing::{Instrument, debug, debug_span, info, warn};
 use webrtc::{
     media_stream::track_local::{TrackLocal, TrackLocalEvent, static_rtp::TrackLocalStaticRTP},
     peer_connection::PeerConnection,
 };
 
-use crate::{api::stream::webrtc::video::h265::H265Payloader, app::AppError};
+use crate::{
+    api::stream::webrtc::video::{h264::H264NalPayloader, h265::H265Payloader},
+    app::AppError,
+};
 
+mod h264;
 mod h265;
 
 pub enum VideoChannelEvent {
@@ -60,8 +61,67 @@ enum State {
     Panic,
     Sending {
         track: Arc<TrackLocalStaticRTP>,
-        frame_sender: UnboundedSender<Message>,
+        frame_sender: mpsc::Sender<Message>,
     },
+}
+
+/// Compressed frames are real-time data: queueing more than a few only adds
+/// latency and memory pressure, never useful work.
+const VIDEO_FRAME_QUEUE_CAPACITY: usize = 4;
+
+enum CodecPayloader {
+    H264(H264NalPayloader),
+    H265(H265Payloader),
+    Av1(Av1Payloader),
+}
+
+impl CodecPayloader {
+    fn payload_nalu_into(
+        &mut self,
+        nalu: &Bytes,
+        mtu: usize,
+        payloads: &mut Vec<Bytes>,
+    ) -> Result<(), webrtc::error::Error> {
+        match self {
+            Self::H264(payloader) => {
+                payloader.payload_nalu_into(nalu, mtu, payloads);
+                Ok(())
+            }
+            Self::H265(payloader) => {
+                payloads.extend(payloader.payload(mtu, nalu)?);
+                Ok(())
+            }
+            Self::Av1(_) => unreachable!("av1 frames are packetized as a unit"),
+        }
+    }
+
+    fn payload_frame(
+        &mut self,
+        frame: &Bytes,
+        mtu: usize,
+    ) -> Result<Vec<Bytes>, webrtc::error::Error> {
+        match self {
+            Self::Av1(payloader) => payloader.payload(mtu, frame),
+            Self::H264(_) | Self::H265(_) => unreachable!("annex b frames are packetized per nalu"),
+        }
+    }
+}
+
+/// Keeps the frame's shared allocation alive while RTP payloaders slice it.
+struct VideoFrameOwner(OwnedVideoFrame);
+
+impl AsRef<[u8]> for VideoFrameOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.0.raw()
+    }
+}
+
+fn frame_slice(frame_bytes: &Bytes, raw_frame: &[u8], data: &[u8]) -> Bytes {
+    let base = raw_frame.as_ptr() as usize;
+    let start = data.as_ptr() as usize - base;
+    debug_assert!(start <= raw_frame.len());
+    debug_assert!(data.len() <= raw_frame.len() - start);
+    frame_bytes.slice(start..start + data.len())
 }
 
 pub struct VideoChannel {
@@ -144,16 +204,16 @@ impl VideoChannel {
             .await?;
 
         let mut payloader = if format.contained_in(VideoFormats::MASK_H264) {
-            Box::new(H264Payloader::default()) as Box<dyn Payloader + Send + Sync>
+            CodecPayloader::H264(H264NalPayloader::default())
         } else if format.contained_in(VideoFormats::MASK_H265) {
-            Box::new(H265Payloader::default()) as Box<dyn Payloader + Send + Sync>
+            CodecPayloader::H265(H265Payloader::default())
         } else {
-            Box::new(Av1Payloader::default()) as Box<dyn Payloader + Send + Sync>
+            CodecPayloader::Av1(Av1Payloader::default())
         };
 
         debug!(codec = ?format, webrtc_codec = ?codec, "webrtc video channel codec selected");
 
-        let (frame_sender, mut frame_receiver) = unbounded_channel();
+        let (frame_sender, mut frame_receiver) = mpsc::channel(VIDEO_FRAME_QUEUE_CAPACITY);
 
         self.state = State::Sending {
             track: track.clone(),
@@ -170,6 +230,8 @@ impl VideoChannel {
                         Message::HdrMetadata(_) => continue,
                         Message::Frame(frame) => frame,
                     };
+                    let frame_bytes = Bytes::from_owner(VideoFrameOwner(frame.clone()));
+                    let raw_frame = frame.raw();
                     let frame = frame.as_ref();
 
                     let timestamp =
@@ -199,11 +261,10 @@ impl VideoChannel {
                                     buffer.data
                                 };
 
-                                let nal_payloads = payloader
-                                    .payload(RTP_OUTBOUND_MTU - 12, &Bytes::copy_from_slice(data))
+                                let nalu = frame_slice(&frame_bytes, raw_frame, data);
+                                payloader
+                                    .payload_nalu_into(&nalu, RTP_OUTBOUND_MTU - 12, &mut payloads)
                                     .expect("failed to payload frame");
-
-                                payloads.extend(nal_payloads);
                             }
                         }
                         VideoFormat::Av1Main8
@@ -213,9 +274,10 @@ impl VideoChannel {
                             // Put all buffers inside one array and let the payloader payload
                             let full_frame = if frame.buffers.len() == 1 {
                                 // fast path
-                                Bytes::copy_from_slice(frame.buffers[0].data)
+                                frame_slice(&frame_bytes, raw_frame, frame.buffers[0].data)
                             } else {
-                                let mut full_frame = BytesMut::new();
+                                let len = frame.buffers.iter().map(|buffer| buffer.data.len()).sum();
+                                let mut full_frame = BytesMut::with_capacity(len);
 
                                 for buffer in &frame.buffers {
                                     full_frame.extend_from_slice(buffer.data);
@@ -225,7 +287,7 @@ impl VideoChannel {
                             };
 
                             let nal_payloads = payloader
-                                .payload(RTP_OUTBOUND_MTU, &full_frame)
+                                .payload_frame(&full_frame, RTP_OUTBOUND_MTU)
                                 .expect("failed to payload frame");
 
                             payloads.extend(nal_payloads);
@@ -275,13 +337,22 @@ impl VideoChannel {
             .flatten()
     }
 
-    pub fn on_frame(&mut self, frame: OwnedVideoFrame) {
+    /// Returns false when the real-time frame queue is already full and the
+    /// frame was dropped instead of being allowed to accumulate latency.
+    pub fn on_frame(&mut self, frame: OwnedVideoFrame) -> bool {
         match &mut self.state {
             State::SelectVideoFormat | State::Panic => {
                 panic!("VideoChannel is in an invalid state")
             }
             State::Sending { frame_sender, .. } => {
-                let _ = frame_sender.send(Message::Frame(frame));
+                match frame_sender.try_send(Message::Frame(frame)) {
+                    Ok(()) => true,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        debug!("dropping video frame because the webrtc send queue is full");
+                        false
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                }
             }
         }
     }
@@ -292,7 +363,7 @@ impl VideoChannel {
                 panic!("VideoChannel is in an invalid state")
             }
             State::Sending { frame_sender, .. } => {
-                let _ = frame_sender.send(Message::HdrMetadata(metadata));
+                let _ = frame_sender.try_send(Message::HdrMetadata(metadata));
             }
         }
     }

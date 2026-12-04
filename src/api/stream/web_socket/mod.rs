@@ -6,7 +6,7 @@ use crate::api::bindings::{
 };
 use actix_web::{Error, HttpRequest, HttpResponse, get, rt::spawn, web::Payload};
 use actix_ws::{Message, MessageStream, Session};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use moonlight_common::stream::{
     proto::{
         audio::AudioStreamEvent,
@@ -20,7 +20,7 @@ use moonlight_common::stream::{
 };
 use tokio::{
     select,
-    sync::mpsc::{UnboundedSender, unbounded_channel},
+    sync::mpsc::{self, error::TrySendError},
     time::{Instant, interval, sleep},
 };
 use tracing::{Instrument, debug, debug_span, error, info, instrument, trace, warn};
@@ -43,6 +43,8 @@ const IDR_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 const REBASE_AFTER: Duration = Duration::from_millis(500);
 /// After resuming, the idr itself briefly raises the delay, so only severe delay drops video again.
 const RESUME_GRACE: Duration = Duration::from_millis(300);
+/// Media is real-time data; a longer queue only adds latency and memory use.
+const WS_SEND_QUEUE_CAPACITY: usize = 16;
 
 mod delay_controller;
 
@@ -140,7 +142,7 @@ async fn handle_ws(
     let response = WebSocketClientboundMessage::Response(stream_response);
     info!(response = ?response, "sending response to client");
 
-    let (mut ws_channel_sender, mut ws_channel_receiver) = unbounded_channel();
+    let (mut ws_channel_sender, mut ws_channel_receiver) = mpsc::channel(WS_SEND_QUEUE_CAPACITY);
     spawn(
         async move {
             while let Some(data) = ws_channel_receiver.recv().await {
@@ -180,7 +182,7 @@ async fn handle_ws(
 }
 
 async fn ws_loop(
-    mut ws_sender: UnboundedSender<WsData>,
+    mut ws_sender: mpsc::Sender<WsData>,
     mut ws_receiver: MessageStream,
     mut stream: MoonlightStream,
     control_config: ControlPacketConfig,
@@ -220,12 +222,17 @@ async fn ws_loop(
                             continue;
                         }
 
-                        let mut buffer = vec![0; 1 + frame.buffer.len()];
-                        buffer[1..].copy_from_slice(&frame.buffer);
+                        let mut buffer = BytesMut::with_capacity(1 + frame.buffer.len());
+                        buffer.extend_from_slice(&[WebSocketChannel::AUDIO]);
+                        buffer.extend_from_slice(&frame.buffer);
 
-                        buffer[0] = WebSocketChannel::AUDIO;
-
-                        let _ = ws_sender.send(WsData::Bytes(buffer.into()));
+                        match ws_sender.try_send(WsData::Bytes(buffer.freeze())) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(_)) => {
+                                trace!("dropping audio packet because the web socket queue is full");
+                            }
+                            Err(TrySendError::Closed(_)) => break,
+                        }
                     }
                     MoonlightStreamEvent::Video(VideoStreamEvent::SignalIdr) => {
                         telemetry.on_host_idr_request();
@@ -287,12 +294,21 @@ async fn ws_loop(
                         let metadata = frame.metadata();
                         telemetry.on_frame(&metadata, raw.len());
 
-                        let mut buffer = vec![0; 1 + VIDEO_HEADER_LEN + raw.len()];
+                        let mut buffer = BytesMut::with_capacity(1 + VIDEO_HEADER_LEN + raw.len());
+                        buffer.resize(1 + VIDEO_HEADER_LEN, 0);
                         buffer[0] = WebSocketChannel::VIDEO;
                         write_video_header(&mut buffer[1..], &metadata, clock.now_us());
-                        buffer[(1 + VIDEO_HEADER_LEN)..].copy_from_slice(raw);
+                        buffer.extend_from_slice(raw);
 
-                        let _ = ws_sender.send(WsData::Bytes(buffer.into()));
+                        match ws_sender.try_send(WsData::Bytes(buffer.freeze())) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(_)) => {
+                                telemetry.on_backlog_drop();
+                                dropping_video_since.get_or_insert(now);
+                                continue;
+                            }
+                            Err(TrySendError::Closed(_)) => break,
+                        }
                     }
                     MoonlightStreamEvent::Control(ControlStreamEvent::Packet(packet)) => {
                         let mut buffer = vec![0; ControlPacket::MAX_SIZE + 1];
@@ -305,7 +321,9 @@ async fn ws_loop(
                             .unwrap();
 
                         buffer.truncate(1 + packet_len);
-                        let _ = ws_sender.send(WsData::Bytes(buffer.into()));
+                        if ws_sender.try_send(WsData::Bytes(buffer.into())).is_err() {
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -314,8 +332,12 @@ async fn ws_loop(
             _ = ping_ticker.tick(), if !ws_stopped => {
                 let bytes = delay_controller.on_ping_send(Instant::now());
 
-                if ws_sender.send(WsData::Ping(bytes)).is_err() {
-                    warn!("failed to send ping");
+                match ws_sender.try_send(WsData::Ping(bytes)) {
+                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Closed(_)) => {
+                        warn!("failed to send ping");
+                        break;
+                    }
                 }
             }
             // relay stats
@@ -401,7 +423,7 @@ async fn ws_loop(
 }
 
 fn send_ws_message(
-    sender: &mut UnboundedSender<WsData>,
+    sender: &mut mpsc::Sender<WsData>,
     message: WebSocketClientboundMessage,
 ) -> bool {
     trace!(message = ?message, "sending text message to client");
@@ -414,10 +436,11 @@ fn send_ws_message(
         }
     };
 
-    if let Err(err) = sender.send(WsData::Text(text)) {
-        warn!(error = %err, "failed to send web socket message");
-        return false;
+    match sender.try_send(WsData::Text(text)) {
+        Ok(()) => true,
+        Err(err) => {
+            warn!(error = %err, "failed to send web socket message");
+            false
+        }
     }
-
-    true
 }

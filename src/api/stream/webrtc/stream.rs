@@ -1,4 +1,8 @@
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{
+    future::pending,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use moonlight_common::stream::{
     control::{
@@ -18,6 +22,8 @@ use webrtc::{
     data_channel::DataChannel,
     peer_connection::{PeerConnection, RTCPeerConnectionState},
 };
+
+const VIDEO_BACKLOG_IDR_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 
 use crate::{
     api::{
@@ -63,6 +69,8 @@ pub async fn webrtc_loop(
 
     let mut moonlight_disconnected = false;
     let mut peer_was_disconnected = true;
+    let mut dropping_video_backlog = false;
+    let mut last_backlog_idr_request: Option<Instant> = None;
     loop {
         if !stream.is_alive() {
             info!("stopping stream because the moonlight stream is dead");
@@ -135,7 +143,37 @@ pub async fn webrtc_loop(
                             continue;
                         }
 
-                        video_channel.on_frame(frame);
+                        // Once backlog is dropped, non-key frames can no longer decode
+                        // cleanly. Keep the bounded queue for the next keyframe instead.
+                        let is_idr = frame.metadata().frame_type.serialize() == 2;
+                        let should_request_idr = last_backlog_idr_request
+                            .is_none_or(|last| last.elapsed() >= VIDEO_BACKLOG_IDR_REQUEST_INTERVAL);
+
+                        if dropping_video_backlog && !is_idr {
+                            telemetry.on_backlog_drop();
+                            if should_request_idr {
+                                telemetry.on_relay_idr_request();
+                                last_backlog_idr_request = Some(Instant::now());
+                                if let Err(err) = stream.send_raw(ControlPacket::RequestIdr) {
+                                    warn!(error = %err, "failed to request idr after dropping video backlog");
+                                }
+                            }
+                            continue;
+                        }
+
+                        if video_channel.on_frame(frame) {
+                            dropping_video_backlog = false;
+                        } else {
+                            dropping_video_backlog = true;
+                            telemetry.on_backlog_drop();
+                            if should_request_idr {
+                                telemetry.on_relay_idr_request();
+                                last_backlog_idr_request = Some(Instant::now());
+                                if let Err(err) = stream.send_raw(ControlPacket::RequestIdr) {
+                                    warn!(error = %err, "failed to request idr after dropping video backlog");
+                                }
+                            }
+                        }
                     }
                     MoonlightStreamEvent::Control(ControlStreamEvent::Packet(packet)) => {
                         if let ControlPacket::ServerTermination { reason } = &packet {

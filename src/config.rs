@@ -191,6 +191,10 @@ pub struct WebServerConfig {
     pub certificate: Option<ConfigSsl>,
     #[serde(default)]
     pub url_path_prefix: String,
+    /// Actix worker threads. Streaming is mostly asynchronous, so two are
+    /// enough for normal use and avoid idle runtimes on machines that report many host CPUs.
+    #[serde(default = "default_workers")]
+    pub workers: usize,
     #[serde(default)]
     pub web_transport: Option<WebTransportConfig>,
 }
@@ -229,6 +233,7 @@ impl Default for WebServerConfig {
             bind_address: default_bind_address(),
             certificate: None,
             url_path_prefix: "".to_string(),
+            workers: default_workers(),
             web_transport: None,
         }
     }
@@ -238,11 +243,17 @@ fn default_bind_address() -> SocketAddr {
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080))
 }
 
+fn default_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |workers| workers.get())
+        .clamp(1, 2)
+}
+
 fn default_web_transport_bind_address() -> SocketAddr {
     SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 4433, 0, 0))
 }
 fn default_web_transport_max_in_flight_video_frames() -> usize {
-    64
+    8
 }
 fn default_web_transport_auto_certificate() -> bool {
     true
