@@ -45,6 +45,8 @@ const REBASE_AFTER: Duration = Duration::from_millis(500);
 const RESUME_GRACE: Duration = Duration::from_millis(300);
 /// Media is real-time data; a longer queue only adds latency and memory use.
 const WS_SEND_QUEUE_CAPACITY: usize = 16;
+/// Queue slots media may not consume, keeping control packets deliverable when video congests the queue.
+const WS_CONTROL_QUEUE_RESERVE: usize = 4;
 
 mod delay_controller;
 
@@ -222,6 +224,11 @@ async fn ws_loop(
                             continue;
                         }
 
+                        if ws_sender.capacity() <= WS_CONTROL_QUEUE_RESERVE {
+                            trace!("dropping audio packet because media filled the web socket queue");
+                            continue;
+                        }
+
                         let mut buffer = BytesMut::with_capacity(1 + frame.buffer.len());
                         buffer.extend_from_slice(&[WebSocketChannel::AUDIO]);
                         buffer.extend_from_slice(&frame.buffer);
@@ -289,6 +296,12 @@ async fn ws_loop(
                             continue;
                         }
 
+                        if ws_sender.capacity() <= WS_CONTROL_QUEUE_RESERVE {
+                            telemetry.on_backlog_drop();
+                            dropping_video_since.get_or_insert(now);
+                            continue;
+                        }
+
                         // TODO: avoid using payloading and depayloading the frame like this
                         let raw = frame.raw();
                         let metadata = frame.metadata();
@@ -321,8 +334,14 @@ async fn ws_loop(
                             .unwrap();
 
                         buffer.truncate(1 + packet_len);
-                        if ws_sender.try_send(WsData::Bytes(buffer.into())).is_err() {
-                            break;
+                        match ws_sender.try_send(WsData::Bytes(buffer.into())) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(_)) => {
+                                // Host control events are controller feedback; dropping one is
+                                // preferable to tearing down an otherwise healthy stream.
+                                trace!("dropping control packet because the web socket queue is full");
+                            }
+                            Err(TrySendError::Closed(_)) => break,
                         }
                     }
                     _ => {}
