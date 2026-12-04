@@ -429,6 +429,7 @@ export class WebRTCTransport implements Transport {
         }
 
         // Close the peer
+        this.controlStream.close()
         this.peer.close()
 
         // Delete our current session on the server
@@ -648,10 +649,14 @@ class WebRtcControlStream implements IControlStream {
         = { moveX: 0, moveY: 0 }
     private mouseScrollX = 0
     private mouseScrollY = 0
+    private mousePositionDirty = false
+    private inputFlushFrame: number | null = null
+    private inputBatchingClosed = false
+    private keyStateDirty = false
 
     private remoteKeyStates: Set<number> = new Set()
     private currentPressedKeys: Set<number> = new Set()
-    private keyStatesSequenceNumber = 0
+    private keyStatesSequenceNumber = 1
 
     private controllerStates: Array<boolean> = []
 
@@ -677,10 +682,7 @@ class WebRtcControlStream implements IControlStream {
         })
         this.mouse.bufferedAmountLowThreshold = this.maxBufferedAmount(this.mouse)
 
-        this.keysCompact = peer.createDataChannel("moonlight.control.keysCompact", {
-            ordered: false,
-            maxRetransmits: 0,
-        })
+        this.keysCompact = peer.createDataChannel("moonlight.control.keysCompact")
         this.keysCompact.bufferedAmountLowThreshold = this.maxBufferedAmount(this.keysCompact)
 
         this.keys = peer.createDataChannel("moonlight.control.keys")
@@ -694,9 +696,14 @@ class WebRtcControlStream implements IControlStream {
             maxRetransmits: 0,
         })
         this.controller.bufferedAmountLowThreshold = this.maxBufferedAmount(this.controller)
+    }
 
-        // Hook into frame loop for sending packets
-        this.sendBatchedInputs()
+    close() {
+        this.inputBatchingClosed = true
+        if (this.inputFlushFrame != null) {
+            globalObject().cancelAnimationFrame(this.inputFlushFrame)
+            this.inputFlushFrame = null
+        }
     }
 
     private maxBufferedAmount(channel: RTCDataChannel): number {
@@ -773,6 +780,8 @@ class WebRtcControlStream implements IControlStream {
                     referenceWidth: input.inner.referenceWidth,
                     referenceHeight: input.inner.referenceHeight,
                 }
+                this.mousePositionDirty = true
+                this.scheduleInputFlush()
                 break
             case ClientInputEvent_Tags.MouseMoveRelative:
                 if ("moveX" in this.mouseState) {
@@ -784,42 +793,33 @@ class WebRtcControlStream implements IControlStream {
                         moveY: input.inner.deltaY
                     }
                 }
+                this.mousePositionDirty = true
+                this.scheduleInputFlush()
                 break
             case ClientInputEvent_Tags.MouseScrollVertical:
                 this.mouseScrollY += input.inner.scrollY
+                this.scheduleInputFlush()
                 break
             case ClientInputEvent_Tags.MouseScrollHorizontal:
                 this.mouseScrollX += input.inner.scrollX
+                this.scheduleInputFlush()
                 break
             case ClientInputEvent_Tags.MouseButton:
-                let keyCode = null
-                switch (input.inner.button) {
-                    case MouseButton.Left:
-                        keyCode = StreamKeys.VK_LBUTTON
-                        break
-                    case MouseButton.Middle:
-                        keyCode = StreamKeys.VK_MBUTTON
-                        break
-                    case MouseButton.Right:
-                        keyCode = StreamKeys.VK_RBUTTON
-                        break
-                    case MouseButton.X1:
-                        keyCode = StreamKeys.VK_XBUTTON1
-                        break
-                    case MouseButton.X2:
-                        keyCode = StreamKeys.VK_XBUTTON2
-                        break
+                // Mouse buttons use the reliable ordered control channel. Sending the current
+                // absolute position first keeps clicks and releases from using stale coordinates.
+                if ("x" in this.mouseState) {
+                    this.sendRaw(new ControlPacket.MouseMoveAbsolute({
+                        x: this.mouseState.x,
+                        y: this.mouseState.y,
+                        referenceWidth: this.mouseState.referenceWidth,
+                        referenceHeight: this.mouseState.referenceHeight,
+                        unused: 0,
+                    }))
                 }
-
-                if (keyCode) {
-                    if (input.inner.action == MouseButtonAction.Press) {
-                        this.currentPressedKeys.add(keyCode)
-                    } else {
-                        this.currentPressedKeys.delete(keyCode)
-                    }
-                }
-
-                this.sendKeysCompact()
+                this.sendRaw(new ControlPacket.MouseButton({
+                    action: input.inner.action,
+                    button: input.inner.button,
+                }))
                 break
             case ClientInputEvent_Tags.Keyboard:
                 if (input.inner.action == KeyAction.Down) {
@@ -828,7 +828,7 @@ class WebRtcControlStream implements IControlStream {
                     this.currentPressedKeys.delete(input.inner.keyCode)
                 }
 
-                this.sendKeysCompact()
+                this.markKeyStateDirty()
                 break
             case ClientInputEvent_Tags.ControllerConnect:
                 controllerNumber = input.inner.controllerNumber % 16
@@ -947,26 +947,43 @@ class WebRtcControlStream implements IControlStream {
     }
 
     private boundSendBatchedInputs = this.sendBatchedInputs.bind(this)
-    private sendBatchedInputs() {
-        if (this.channel?.readyState == "closed") {
+    private scheduleInputFlush() {
+        if (this.inputBatchingClosed || this.inputFlushFrame != null) {
             return
         }
-        globalObject().requestAnimationFrame(this.boundSendBatchedInputs)
+        this.inputFlushFrame = globalObject().requestAnimationFrame(this.boundSendBatchedInputs)
+    }
+
+    private markKeyStateDirty() {
+        if (this.keysCompact.readyState == "open") {
+            this.sendKeysCompact()
+            this.keyStateDirty = false
+        } else {
+            this.keyStateDirty = true
+        }
+        this.scheduleInputFlush()
+    }
+
+    private sendBatchedInputs() {
+        this.inputFlushFrame = null
+        if (this.inputBatchingClosed) {
+            return
+        }
 
         // -- Send mouse
         if ("x" in this.mouseState) {
-            this.trySendOn(this.mouseAbsolute, new ControlPacket.MouseMoveAbsolute({
-                x: this.mouseState.x,
-                y: this.mouseState.y,
-                referenceWidth: this.mouseState.referenceWidth,
-                referenceHeight: this.mouseState.referenceHeight,
-                unused: 0,
-            }))
-        } else {
-            const notChanged = this.mouseState.moveX == 0 && this.mouseState.moveY == 0
-            const changed = !notChanged
-
-            if (changed) {
+            if (this.mousePositionDirty && this.mouseAbsolute.readyState == "open") {
+                this.trySendOn(this.mouseAbsolute, new ControlPacket.MouseMoveAbsolute({
+                    x: this.mouseState.x,
+                    y: this.mouseState.y,
+                    referenceWidth: this.mouseState.referenceWidth,
+                    referenceHeight: this.mouseState.referenceHeight,
+                    unused: 0,
+                }))
+                this.mousePositionDirty = false
+            }
+        } else if (this.mousePositionDirty && this.mouse.readyState == "open") {
+            if (this.mouseState.moveX != 0 || this.mouseState.moveY != 0) {
                 this.trySendOn(this.mouse, new ControlPacket.MouseMoveRelative({
                     deltaX: this.mouseState.moveX,
                     deltaY: this.mouseState.moveY
@@ -977,16 +994,17 @@ class WebRtcControlStream implements IControlStream {
                 moveX: 0,
                 moveY: 0,
             }
+            this.mousePositionDirty = false
         }
 
         // -- Send Mouse Scroll
-        if (this.mouseScrollX != 0) {
+        if (this.mouseScrollX != 0 && this.mouseAbsolute.readyState == "open") {
             this.trySendOn(this.mouseAbsolute, new ControlPacket.MouseHorizontalScroll({
                 scrollAmount: this.mouseScrollX
             }))
             this.mouseScrollX = 0
         }
-        if (this.mouseScrollY != 0) {
+        if (this.mouseScrollY != 0 && this.mouseAbsolute.readyState == "open") {
             this.trySendOn(this.mouseAbsolute, new ControlPacket.MouseScroll({
                 scrollAmount1: this.mouseScrollY,
                 scrollAmount2: this.mouseScrollY,
@@ -995,7 +1013,19 @@ class WebRtcControlStream implements IControlStream {
             this.mouseScrollY = 0
         }
 
-        this.sendKeysCompact()
+        if (this.keysCompact.readyState == "open" && this.keyStateDirty) {
+            this.sendKeysCompact()
+            this.keyStateDirty = false
+        }
+
+        if (
+            this.mousePositionDirty ||
+            this.mouseScrollX != 0 ||
+            this.mouseScrollY != 0 ||
+            this.keyStateDirty
+        ) {
+            this.scheduleInputFlush()
+        }
     }
 
     private sendKeysCompact() {

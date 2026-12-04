@@ -129,27 +129,41 @@ export function copyIntoYuv(buffers: Uint8Array[], stride: [number, number], wid
     let offset = 0
 
     // Copy Y plane
-    for (let y = 0; y < height; y++) {
-        const srcStart = y * yStride
-        const srcEnd = srcStart + width
-        outBuffer.set(yPlane.subarray(srcStart, srcEnd), offset)
-        offset += width
+    if (yStride == width) {
+        outBuffer.set(yPlane.subarray(0, ySize), offset)
+        offset += ySize
+    } else {
+        for (let y = 0; y < height; y++) {
+            const srcStart = y * yStride
+            const srcEnd = srcStart + width
+            outBuffer.set(yPlane.subarray(srcStart, srcEnd), offset)
+            offset += width
+        }
     }
 
     // Copy U plane
-    for (let y = 0; y < uvHeight; y++) {
-        const srcStart = y * uvStride
-        const srcEnd = srcStart + uvWidth
-        outBuffer.set(uPlane.subarray(srcStart, srcEnd), offset)
-        offset += uvWidth
+    if (uvStride == uvWidth) {
+        outBuffer.set(uPlane.subarray(0, uvSize), offset)
+        offset += uvSize
+    } else {
+        for (let y = 0; y < uvHeight; y++) {
+            const srcStart = y * uvStride
+            const srcEnd = srcStart + uvWidth
+            outBuffer.set(uPlane.subarray(srcStart, srcEnd), offset)
+            offset += uvWidth
+        }
     }
 
     // Copy V plane
-    for (let y = 0; y < uvHeight; y++) {
-        const srcStart = y * uvStride
-        const srcEnd = srcStart + uvWidth
-        outBuffer.set(vPlane.subarray(srcStart, srcEnd), offset)
-        offset += uvWidth
+    if (uvStride == uvWidth) {
+        outBuffer.set(vPlane.subarray(0, uvSize), offset)
+    } else {
+        for (let y = 0; y < uvHeight; y++) {
+            const srcStart = y * uvStride
+            const srcEnd = srcStart + uvWidth
+            outBuffer.set(vPlane.subarray(srcStart, srcEnd), offset)
+            offset += uvWidth
+        }
     }
 
     return outBuffer

@@ -39,8 +39,8 @@ abstract class BaseCanvasFrameDrawPipe implements Pipe {
     }
 
     async setup(setup: VideoRendererSetup): Promise<void> {
-        if (this.animationFrameRequest == null) {
-            this.animationFrameRequest = requestAnimationFrame(this.onAnimationFrame.bind(this))
+        if (!this.drawOnSubmit && this.animationFrameRequest == null) {
+            this.animationFrameRequest = globalObject().requestAnimationFrame(this.boundOnAnimationFrame)
         }
 
         if ("setup" in this.base && typeof this.base.setup == "function") {
@@ -49,6 +49,11 @@ abstract class BaseCanvasFrameDrawPipe implements Pipe {
     }
 
     cleanup() {
+        if (this.animationFrameRequest != null) {
+            globalObject().cancelAnimationFrame(this.animationFrameRequest)
+            this.animationFrameRequest = null
+        }
+
         if ("cleanup" in this.base && typeof this.base.cleanup == "function") {
             return this.base.cleanup(...arguments)
         }
@@ -63,11 +68,15 @@ abstract class BaseCanvasFrameDrawPipe implements Pipe {
     /** Draw currentFrame to canvas if context and frame are ready. Only updates size when dimensions change. */
     protected abstract drawCurrentFrameIfReady(): void
 
+    private boundOnAnimationFrame = this.onAnimationFrame.bind(this)
     private onAnimationFrame() {
-        if (!this.drawOnSubmit) {
-            this.drawCurrentFrameIfReady()
+        if (this.drawOnSubmit) {
+            this.animationFrameRequest = null
+            return
         }
-        this.animationFrameRequest = requestAnimationFrame(this.onAnimationFrame.bind(this))
+
+        this.drawCurrentFrameIfReady()
+        this.animationFrameRequest = globalObject().requestAnimationFrame(this.boundOnAnimationFrame)
     }
 
     getBase(): Pipe | null {
@@ -103,6 +112,13 @@ export class CanvasFrameDrawPipe extends BaseCanvasFrameDrawPipe implements Fram
 
         this.currentFrame = frame
         this.onFrameSubmitted()
+    }
+
+    cleanup() {
+        this.currentFrame?.close()
+        this.currentFrame = null
+
+        return super.cleanup()
     }
 
     /** Draw currentFrame to canvas if context and frame are ready. Only updates size when dimensions change. */
@@ -153,6 +169,12 @@ export class CanvasRgbaFrameDrawPipe extends BaseCanvasFrameDrawPipe implements 
         this.currentFrame = new ImageData(frame.buffer, frame.width, frame.height)
 
         this.onFrameSubmitted()
+    }
+
+    cleanup() {
+        this.currentFrame = null
+
+        return super.cleanup()
     }
 
     /** Draw currentFrame to canvas if context and frame are ready. Only updates size when dimensions change. */
@@ -492,6 +514,8 @@ void main() {
     }
 
     cleanup() {
+        this.currentFrame = null
+
         const { context: gl } = this.base.useCanvasContext("webgl")
         if (gl) {
             gl.deleteTexture(this.textureY)

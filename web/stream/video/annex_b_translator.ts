@@ -21,16 +21,8 @@ export const VIDEO_DECODER_CODECS_OUT_OF_BAND: Record<keyof VideoFormats, string
 }
 
 
-const START_CODE_SHORT = new Uint8Array([0x00, 0x00, 0x01]); // 3-byte start code
-const START_CODE_LONG = new Uint8Array([0x00, 0x00, 0x00, 0x01]); // 4-byte start code
-function startsWith(buffer: Uint8Array, position: number, check: Uint8Array): boolean {
-    for (let i = 0; i < check.length; i++) {
-        if (buffer[position + i] != check[i]) {
-            return false
-        }
-    }
-    return true
-}
+const START_CODE_SHORT_LENGTH = 3
+const START_CODE_LONG_LENGTH = 4
 
 export abstract class CodecStreamTranslator {
 
@@ -74,7 +66,7 @@ export abstract class CodecStreamTranslator {
         let currentFrameSize = 0
 
         let handleStartCode = () => {
-            const slice = data.slice(unitBegin, currentPosition)
+            const slice = data.subarray(unitBegin, currentPosition)
 
             const { include } = this.onChunkUnit(slice)
 
@@ -82,14 +74,10 @@ export abstract class CodecStreamTranslator {
                 // Append size + data
                 this.checkFrameBufferSize(currentFrameSize, slice.length + 4)
 
-                // Append size
-                const sizeBuffer = new ByteBuffer(4)
-                sizeBuffer.putU32(slice.length)
-                sizeBuffer.flip()
-
-                this.currentFrame.set(sizeBuffer.getRemainingBuffer(), currentFrameSize)
-
-                // Append data
+                this.currentFrame[currentFrameSize] = slice.length >>> 24
+                this.currentFrame[currentFrameSize + 1] = (slice.length >>> 16) & 0xff
+                this.currentFrame[currentFrameSize + 2] = (slice.length >>> 8) & 0xff
+                this.currentFrame[currentFrameSize + 3] = slice.length & 0xff
                 this.currentFrame.set(slice, currentFrameSize + 4)
 
                 currentFrameSize += slice.length + 4
@@ -100,12 +88,14 @@ export abstract class CodecStreamTranslator {
             let startCodeLength = 0
             let foundStartCode = false
 
-            if (startsWith(data, currentPosition, START_CODE_LONG)) {
-                foundStartCode = true
-                startCodeLength = START_CODE_LONG.length
-            } else if (startsWith(data, currentPosition, START_CODE_SHORT)) {
-                foundStartCode = true
-                startCodeLength = START_CODE_SHORT.length
+            if (data[currentPosition] == 0) {
+                if (data[currentPosition + 1] == 0 && data[currentPosition + 2] == 0 && data[currentPosition + 3] == 1) {
+                    foundStartCode = true
+                    startCodeLength = START_CODE_LONG_LENGTH
+                } else if (data[currentPosition + 1] == 0 && data[currentPosition + 2] == 1) {
+                    foundStartCode = true
+                    startCodeLength = START_CODE_SHORT_LENGTH
+                }
             }
 
             if (foundStartCode) {
