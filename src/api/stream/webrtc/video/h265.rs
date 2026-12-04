@@ -336,11 +336,11 @@ impl Payloader for H265Payloader {
         let header = NalHeader::parse(header);
 
         if header.nal_unit_type == NalUnitType::VpsNut {
-            self.vps_nalu.replace(b.clone());
+            self.vps_nalu.replace(Bytes::copy_from_slice(b));
         } else if header.nal_unit_type == NalUnitType::SpsNut {
-            self.sps_nalu.replace(b.clone());
+            self.sps_nalu.replace(Bytes::copy_from_slice(b));
         } else if header.nal_unit_type == NalUnitType::PpsNut {
-            self.pps_nalu.replace(b.clone());
+            self.pps_nalu.replace(Bytes::copy_from_slice(b));
         }
 
         if let (Some(vps_nalu), Some(sps_nalu), Some(pps_nalu)) =

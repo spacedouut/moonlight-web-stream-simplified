@@ -126,22 +126,6 @@ fn init_log(config: &Config) -> Option<non_blocking::WorkerGuard> {
     let env_filter = EnvFilter::builder()
         .with_default_directive(config_level_filter.into())
         .from_env_lossy()
-        // Add default directives
-        .add_directive(
-            "actix_http::h1=debug"
-                .parse()
-                .expect("failed to add actix-web tracing directive"),
-        )
-        .add_directive(
-            "h2=debug"
-                .parse()
-                .expect("failed to add h2 tracing directive"),
-        )
-        .add_directive(
-            "mio::poll=debug"
-                .parse()
-                .expect("failed to add mio tracing directive"),
-        )
         // Filter out webrtc specific modules, because they just debug log everything
         .add_directive(
             "rtc::peer_connection::handler::sctp=info"
@@ -273,6 +257,7 @@ async fn start(config: Config) -> Result<(), anyhow::Error> {
     let app = Data::new(app);
 
     let bind_address = app.config().web_server.bind_address;
+    let workers = app.config().web_server.workers.max(1);
     let server = HttpServer::new({
         let url_path_prefix = config.web_server.url_path_prefix.clone();
         let app = app.clone();
@@ -297,7 +282,8 @@ async fn start(config: Config) -> Result<(), anyhow::Error> {
                         .service(web_service()),
                 )
         }
-    });
+    })
+    .workers(workers);
 
     let tls_config = if let Some(certificate) = app.config().web_server.certificate.as_ref() {
         info!("[Server]: Running Https Server with ssl tls");

@@ -72,6 +72,13 @@ mimalloc = "0.1.52"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
 
+# The relay is a long-running binary whose hot paths are packet copies and
+# codec packetization. Spend release compile time once to reduce steady-state CPU.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [lints.clippy]
 too_many_arguments = "allow"
 unwrap_used = "warn"

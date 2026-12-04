@@ -306,7 +306,7 @@ WebTransport streams over HTTP/3 and QUIC. Configure it under `web_server.web_tr
             "public_url": "https://example.com:4433",
             "advertise_certificate_hash": false,
             "auto_certificate": true,
-            "max_in_flight_video_frames": 64
+            "max_in_flight_video_frames": 32
         }
     }
 }
@@ -319,10 +319,11 @@ WebTransport endpoint and rotates it automatically; its hash is always advertise
 browser, so no certificate files are needed and WebTransport works even without TLS on the
 web server. Set it to `false` to serve the configured `web_server.certificate` instead.
 `advertise_certificate_hash` is intended only for short-lived ECDSA certificates.
-`max_in_flight_video_frames` (default `64`) limits how many video frames can be sent but not yet
+`max_in_flight_video_frames` (default `32`) limits how many video frames can be sent but not yet
 acknowledged by the browser. When the limit is reached, the relay drops the backlog and requests a
-keyframe instead of delivering late frames. Lower values keep latency down on unstable connections
-at the cost of more keyframe recoveries; at 60 fps, `64` allows about a second of backlog.
+keyframe instead of delivering late frames. Lower values keep latency and memory use down on unstable
+connections at the cost of keyframe recoveries on high-latency links; `32` allows about 533 ms at
+60 fps or 266 ms at 120 fps.
 
 WebTransport messages use `u32` big-endian length-prefixed frames with a one-byte kind:
 kind `0` contains the existing JSON messages, and kind `1` contains the existing
@@ -357,6 +358,17 @@ Environment Variable: `BIND_ADDRESS=0.0.0.0:8080`
 {
     "web_server": {
         "bind_address": "0.0.0.0:8080"
+    }
+}
+```
+
+### Worker Threads
+The number of Actix worker threads. Streaming is mostly asynchronous, so the default is the number of available CPUs capped at 2. This avoids idle runtimes on machines or containers that report many host CPUs. Raise it only if you serve many simultaneous streams.
+
+```json
+{
+    "web_server": {
+        "workers": 4
     }
 }
 ```

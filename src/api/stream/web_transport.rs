@@ -23,7 +23,7 @@ use actix_web::{
     get,
     web::{Data, Json},
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use moonlight_common::stream::{
     proto::{
         audio::AudioStreamEvent,
@@ -66,7 +66,7 @@ use crate::{
         },
     },
     app::{App, AppError, auth::AuthUser},
-    config::WebTransportConfig,
+    config::{WebTransportConfig, default_web_transport_max_in_flight_video_frames},
 };
 
 const MESSAGE_STREAM_PRIORITY: i32 = 2;
@@ -518,7 +518,9 @@ async fn handle_session(
         .web_server
         .web_transport
         .as_ref()
-        .map_or(64, |config| config.max_in_flight_video_frames)
+        .map_or_else(default_web_transport_max_in_flight_video_frames, |config| {
+            config.max_in_flight_video_frames
+        })
         .max(1);
     let mut video_sender = VideoSender::new(connection.clone(), max_in_flight_video_frames);
     let clock = RelayClock::new();
@@ -536,7 +538,8 @@ async fn handle_session(
                 let event = result?;
                 let data = match event {
                     MoonlightStreamEvent::Audio(AudioStreamEvent::OnFrame(frame)) => {
-                        let mut buffer = vec![WebSocketChannel::AUDIO];
+                        let mut buffer = BytesMut::with_capacity(1 + frame.buffer.len());
+                        buffer.extend_from_slice(&[WebSocketChannel::AUDIO]);
                         buffer.extend_from_slice(&frame.buffer);
                         if connection.max_datagram_size().is_some_and(|max| buffer.len() <= max) {
                             Outgoing::Datagram(buffer.into())
@@ -554,11 +557,12 @@ async fn handle_session(
                         let raw = frame.raw();
                         let metadata = frame.metadata();
                         telemetry.on_frame(&metadata, raw.len());
-                        let mut buffer = vec![0; 1 + VIDEO_HEADER_LEN + raw.len()];
+                        let mut buffer = BytesMut::with_capacity(1 + VIDEO_HEADER_LEN + raw.len());
+                        buffer.resize(1 + VIDEO_HEADER_LEN, 0);
                         buffer[0] = WebSocketChannel::VIDEO;
                         write_video_header(&mut buffer[1..], &metadata, clock.now_us());
-                        buffer[(1 + VIDEO_HEADER_LEN)..].copy_from_slice(raw);
-                        let outcome = video_sender.send(buffer.into(), idr);
+                        buffer.extend_from_slice(raw);
+                        let outcome = video_sender.send(buffer.freeze(), idr);
                         if outcome.dropped_backlog {
                             telemetry.on_backlog_drop();
                         }
