@@ -27,8 +27,6 @@ const DECODE_STALL_TIMEOUT_TICKS = 5
 // The first frame needs a keyframe and decoder setup, which can take several
 // seconds on slow clients, so allow longer before the first frame is decoded.
 const FIRST_FRAME_TIMEOUT_TICKS = 15
-const KEY_STATE_REPEAT_MS = 250
-const KEY_STATE_HEARTBEAT_MS = 50
 
 export class WebRTCTransport implements Transport {
 
@@ -655,12 +653,10 @@ class WebRtcControlStream implements IControlStream {
     private inputFlushFrame: number | null = null
     private inputBatchingClosed = false
     private keyStateDirty = false
-    private keyStateRepeatUntil = 0
-    private lastKeyStateSentAt = 0
 
     private remoteKeyStates: Set<number> = new Set()
     private currentPressedKeys: Set<number> = new Set()
-    private keyStatesSequenceNumber = 0
+    private keyStatesSequenceNumber = 1
 
     private controllerStates: Array<boolean> = []
 
@@ -686,10 +682,7 @@ class WebRtcControlStream implements IControlStream {
         })
         this.mouse.bufferedAmountLowThreshold = this.maxBufferedAmount(this.mouse)
 
-        this.keysCompact = peer.createDataChannel("moonlight.control.keysCompact", {
-            ordered: false,
-            maxRetransmits: 0,
-        })
+        this.keysCompact = peer.createDataChannel("moonlight.control.keysCompact")
         this.keysCompact.bufferedAmountLowThreshold = this.maxBufferedAmount(this.keysCompact)
 
         this.keys = peer.createDataChannel("moonlight.control.keys")
@@ -812,34 +805,21 @@ class WebRtcControlStream implements IControlStream {
                 this.scheduleInputFlush()
                 break
             case ClientInputEvent_Tags.MouseButton:
-                let keyCode = null
-                switch (input.inner.button) {
-                    case MouseButton.Left:
-                        keyCode = StreamKeys.VK_LBUTTON
-                        break
-                    case MouseButton.Middle:
-                        keyCode = StreamKeys.VK_MBUTTON
-                        break
-                    case MouseButton.Right:
-                        keyCode = StreamKeys.VK_RBUTTON
-                        break
-                    case MouseButton.X1:
-                        keyCode = StreamKeys.VK_XBUTTON1
-                        break
-                    case MouseButton.X2:
-                        keyCode = StreamKeys.VK_XBUTTON2
-                        break
+                // Mouse buttons use the reliable ordered control channel. Sending the current
+                // absolute position first keeps clicks and releases from using stale coordinates.
+                if ("x" in this.mouseState) {
+                    this.sendRaw(new ControlPacket.MouseMoveAbsolute({
+                        x: this.mouseState.x,
+                        y: this.mouseState.y,
+                        referenceWidth: this.mouseState.referenceWidth,
+                        referenceHeight: this.mouseState.referenceHeight,
+                        unused: 0,
+                    }))
                 }
-
-                if (keyCode) {
-                    if (input.inner.action == MouseButtonAction.Press) {
-                        this.currentPressedKeys.add(keyCode)
-                    } else {
-                        this.currentPressedKeys.delete(keyCode)
-                    }
-                }
-
-                this.markKeyStateDirty()
+                this.sendRaw(new ControlPacket.MouseButton({
+                    action: input.inner.action,
+                    button: input.inner.button,
+                }))
                 break
             case ClientInputEvent_Tags.Keyboard:
                 if (input.inner.action == KeyAction.Down) {
@@ -975,13 +955,9 @@ class WebRtcControlStream implements IControlStream {
     }
 
     private markKeyStateDirty() {
-        const now = performance.now()
-        this.keyStateRepeatUntil = now + KEY_STATE_REPEAT_MS
-
         if (this.keysCompact.readyState == "open") {
             this.sendKeysCompact()
             this.keyStateDirty = false
-            this.lastKeyStateSentAt = now
         } else {
             this.keyStateDirty = true
         }
@@ -993,8 +969,6 @@ class WebRtcControlStream implements IControlStream {
         if (this.inputBatchingClosed) {
             return
         }
-
-        const now = performance.now()
 
         // -- Send mouse
         if ("x" in this.mouseState) {
@@ -1039,21 +1013,16 @@ class WebRtcControlStream implements IControlStream {
             this.mouseScrollY = 0
         }
 
-        const keyStateHeartbeatDue = now - this.lastKeyStateSentAt >= KEY_STATE_HEARTBEAT_MS
-        const shouldRepeatKeyState = this.currentPressedKeys.size > 0 || now < this.keyStateRepeatUntil
-        if (this.keysCompact.readyState == "open" && (this.keyStateDirty || (shouldRepeatKeyState && keyStateHeartbeatDue))) {
+        if (this.keysCompact.readyState == "open" && this.keyStateDirty) {
             this.sendKeysCompact()
             this.keyStateDirty = false
-            this.lastKeyStateSentAt = now
         }
 
         if (
             this.mousePositionDirty ||
             this.mouseScrollX != 0 ||
             this.mouseScrollY != 0 ||
-            this.keyStateDirty ||
-            this.currentPressedKeys.size > 0 ||
-            now < this.keyStateRepeatUntil
+            this.keyStateDirty
         ) {
             this.scheduleInputFlush()
         }
