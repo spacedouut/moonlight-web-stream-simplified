@@ -252,8 +252,8 @@ fn default_workers() -> usize {
 fn default_web_transport_bind_address() -> SocketAddr {
     SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 4433, 0, 0))
 }
-fn default_web_transport_max_in_flight_video_frames() -> usize {
-    8
+pub(crate) fn default_web_transport_max_in_flight_video_frames() -> usize {
+    32
 }
 fn default_web_transport_auto_certificate() -> bool {
     true

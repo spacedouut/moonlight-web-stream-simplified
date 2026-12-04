@@ -66,7 +66,7 @@ use crate::{
         },
     },
     app::{App, AppError, auth::AuthUser},
-    config::WebTransportConfig,
+    config::{WebTransportConfig, default_web_transport_max_in_flight_video_frames},
 };
 
 const MESSAGE_STREAM_PRIORITY: i32 = 2;
@@ -518,7 +518,9 @@ async fn handle_session(
         .web_server
         .web_transport
         .as_ref()
-        .map_or(8, |config| config.max_in_flight_video_frames)
+        .map_or_else(default_web_transport_max_in_flight_video_frames, |config| {
+            config.max_in_flight_video_frames
+        })
         .max(1);
     let mut video_sender = VideoSender::new(connection.clone(), max_in_flight_video_frames);
     let clock = RelayClock::new();
