@@ -49,9 +49,7 @@ const WS_MEDIA_QUEUE_CAPACITY: usize = 16;
 const WS_TELEMETRY_QUEUE_CAPACITY: usize = 4;
 /// Small control-only queue slots. Control packets are tiny, so this adds little
 /// memory while keeping state changes deliverable when media congests the queue.
-const WS_CONTROL_QUEUE_CAPACITY: usize = 4;
-const WS_SEND_QUEUE_CAPACITY: usize =
-    WS_MEDIA_QUEUE_CAPACITY + WS_TELEMETRY_QUEUE_CAPACITY + WS_CONTROL_QUEUE_CAPACITY;
+const WS_CONTROL_QUEUE_CAPACITY: usize = 8;
 
 mod delay_controller;
 
@@ -59,6 +57,12 @@ enum WsData {
     Ping(Bytes),
     Bytes(Bytes),
     Text(String),
+}
+
+struct WsQueues {
+    media: mpsc::Sender<WsData>,
+    telemetry: mpsc::Sender<WsData>,
+    control: mpsc::Sender<WsData>,
 }
 
 #[get("/host/stream/web_socket")]
@@ -149,24 +153,46 @@ async fn handle_ws(
     let response = WebSocketClientboundMessage::Response(stream_response);
     info!(response = ?response, "sending response to client");
 
-    let (mut ws_channel_sender, mut ws_channel_receiver) = mpsc::channel(WS_SEND_QUEUE_CAPACITY);
+    let (media_sender, mut media_receiver) = mpsc::channel(WS_MEDIA_QUEUE_CAPACITY);
+    let (telemetry_sender, mut telemetry_receiver) = mpsc::channel(WS_TELEMETRY_QUEUE_CAPACITY);
+    let (control_sender, mut control_receiver) = mpsc::channel(WS_CONTROL_QUEUE_CAPACITY);
     spawn(
         async move {
-            while let Some(data) = ws_channel_receiver.recv().await {
-                match data {
-                    WsData::Bytes(bytes) => {
-                        if ws_sender.binary(bytes).await.is_err() {
-                            break;
+            let mut media_open = true;
+            let mut telemetry_open = true;
+            let mut control_open = true;
+
+            while media_open || telemetry_open || control_open {
+                select! {
+                    biased;
+                    data = control_receiver.recv(), if control_open => {
+                        match data {
+                            Some(data) => {
+                                if !write_ws_data(&mut ws_sender, data).await {
+                                    break;
+                                }
+                            }
+                            None => control_open = false,
                         }
                     }
-                    WsData::Text(text) => {
-                        if ws_sender.text(text).await.is_err() {
-                            break;
+                    data = telemetry_receiver.recv(), if telemetry_open => {
+                        match data {
+                            Some(data) => {
+                                if !write_ws_data(&mut ws_sender, data).await {
+                                    break;
+                                }
+                            }
+                            None => telemetry_open = false,
                         }
                     }
-                    WsData::Ping(bytes) => {
-                        if ws_sender.ping(&bytes).await.is_err() {
-                            break;
+                    data = media_receiver.recv(), if media_open => {
+                        match data {
+                            Some(data) => {
+                                if !write_ws_data(&mut ws_sender, data).await {
+                                    break;
+                                }
+                            }
+                            None => media_open = false,
                         }
                     }
                 }
@@ -177,11 +203,17 @@ async fn handle_ws(
         .instrument(debug_span!("ws_sender")),
     );
 
+    let ws_queues = WsQueues {
+        media: media_sender,
+        telemetry: telemetry_sender,
+        control: control_sender,
+    };
+
     // send response
-    send_ws_message(&mut ws_channel_sender, response);
+    send_ws_message(&ws_queues, response);
 
     // main loop
-    if let Err(err) = ws_loop(ws_channel_sender, ws_receiver, stream, control_config).await {
+    if let Err(err) = ws_loop(ws_queues, ws_receiver, stream, control_config).await {
         error!(error = %err, "web socket main loop errored, closing stream");
     }
 
@@ -189,7 +221,7 @@ async fn handle_ws(
 }
 
 async fn ws_loop(
-    mut ws_sender: mpsc::Sender<WsData>,
+    ws_queues: WsQueues,
     mut ws_receiver: MessageStream,
     mut stream: MoonlightStream,
     control_config: ControlPacketConfig,
@@ -229,16 +261,11 @@ async fn ws_loop(
                             continue;
                         }
 
-                        if ws_sender.capacity() <= WS_TELEMETRY_QUEUE_CAPACITY + WS_CONTROL_QUEUE_CAPACITY {
-                            trace!("dropping audio packet because media filled the web socket queue");
-                            continue;
-                        }
-
                         let mut buffer = BytesMut::with_capacity(1 + frame.buffer.len());
                         buffer.extend_from_slice(&[WebSocketChannel::AUDIO]);
                         buffer.extend_from_slice(&frame.buffer);
 
-                        match ws_sender.try_send(WsData::Bytes(buffer.freeze())) {
+                        match ws_queues.media.try_send(WsData::Bytes(buffer.freeze())) {
                             Ok(()) => {}
                             Err(TrySendError::Full(_)) => {
                                 trace!("dropping audio packet because the web socket queue is full");
@@ -301,12 +328,6 @@ async fn ws_loop(
                             continue;
                         }
 
-                        if ws_sender.capacity() <= WS_TELEMETRY_QUEUE_CAPACITY + WS_CONTROL_QUEUE_CAPACITY {
-                            telemetry.on_backlog_drop();
-                            dropping_video_since.get_or_insert(now);
-                            continue;
-                        }
-
                         // TODO: avoid using payloading and depayloading the frame like this
                         let raw = frame.raw();
                         let metadata = frame.metadata();
@@ -318,7 +339,7 @@ async fn ws_loop(
                         write_video_header(&mut buffer[1..], &metadata, clock.now_us());
                         buffer.extend_from_slice(raw);
 
-                        match ws_sender.try_send(WsData::Bytes(buffer.freeze())) {
+                        match ws_queues.media.try_send(WsData::Bytes(buffer.freeze())) {
                             Ok(()) => {}
                             Err(TrySendError::Full(_)) => {
                                 telemetry.on_backlog_drop();
@@ -339,10 +360,10 @@ async fn ws_loop(
                             .unwrap();
 
                         buffer.truncate(1 + packet_len);
-                        match ws_sender.try_send(WsData::Bytes(buffer.into())) {
+                        match ws_queues.control.try_send(WsData::Bytes(buffer.into())) {
                             Ok(()) => {}
                             Err(TrySendError::Full(_)) => {
-                                // Control packets are stateful and ordered. If even their reserved
+                                // Control packets are stateful and ordered. If even their dedicated
                                 // queue is full, closing is safer than silently losing one.
                                 warn!("web socket control queue is full");
                                 break;
@@ -355,17 +376,15 @@ async fn ws_loop(
             }
             // delay controller
             _ = ping_ticker.tick(), if !ws_stopped => {
-                if ws_sender.capacity() > WS_CONTROL_QUEUE_CAPACITY {
-                    let now = Instant::now();
-                    let (ping_id, bytes) = delay_controller.next_ping();
+                let now = Instant::now();
+                let (ping_id, bytes) = delay_controller.next_ping();
 
-                    match ws_sender.try_send(WsData::Ping(bytes)) {
-                        Ok(()) => delay_controller.on_ping_sent(ping_id, now),
-                        Err(TrySendError::Full(_)) => {}
-                        Err(TrySendError::Closed(_)) => {
-                            warn!("failed to send ping");
-                            break;
-                        }
+                match ws_queues.telemetry.try_send(WsData::Ping(bytes)) {
+                    Ok(()) => delay_controller.on_ping_sent(ping_id, now),
+                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Closed(_)) => {
+                        warn!("failed to send ping");
+                        break;
                     }
                 }
             }
@@ -381,7 +400,7 @@ async fn ws_loop(
 
                 let stats = telemetry.take(clock.now_us(), Some((rtt.rtt, rtt.rtt_variance)), None);
                 send_ws_message(
-                    &mut ws_sender,
+                    &ws_queues,
                     WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayStats(stats)),
                 );
             }
@@ -425,7 +444,7 @@ async fn ws_loop(
 
                         if let WebSocketServerboundMessage::Stats(StreamStatsServerboundMessage::Ping(id)) =
                             message
-                            && !send_ws_message(&mut ws_sender, WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::Pong {
+                            && !send_ws_message(&ws_queues, WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::Pong {
                                 id,
                                 relay_time_us: clock.now_us() as f64,
                             }))
@@ -452,20 +471,26 @@ async fn ws_loop(
     Ok(())
 }
 
-fn send_ws_message(
-    sender: &mut mpsc::Sender<WsData>,
-    message: WebSocketClientboundMessage,
-) -> bool {
+async fn write_ws_data(ws_sender: &mut Session, data: WsData) -> bool {
+    match data {
+        WsData::Bytes(bytes) => ws_sender.binary(bytes).await.is_ok(),
+        WsData::Text(text) => ws_sender.text(text).await.is_ok(),
+        WsData::Ping(bytes) => ws_sender.ping(&bytes).await.is_ok(),
+    }
+}
+
+fn send_ws_message(queues: &WsQueues, message: WebSocketClientboundMessage) -> bool {
     trace!(message = ?message, "sending text message to client");
 
     let droppable = matches!(
         message,
         WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayStats(_))
     );
-    if droppable && sender.capacity() <= WS_CONTROL_QUEUE_CAPACITY {
-        trace!("dropping web socket telemetry because media congested the queue");
-        return false;
-    }
+    let sender = if droppable {
+        &queues.telemetry
+    } else {
+        &queues.control
+    };
 
     let text = match serde_json::to_string(&message) {
         Ok(value) => value,
