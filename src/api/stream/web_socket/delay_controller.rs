@@ -32,14 +32,19 @@ pub struct DelayController {
 }
 
 impl DelayController {
-    pub fn on_ping_send(&mut self, time: Instant) -> Bytes {
+    pub fn next_ping(&mut self) -> (u64, Bytes) {
         let current_ping = self.current_ping;
-        self.pings.insert(current_ping, time);
-        trace!(id = %current_ping, "sending ping with id");
-
         self.current_ping = self.current_ping.wrapping_add(1);
 
-        Bytes::copy_from_slice(&current_ping.to_le_bytes())
+        (
+            current_ping,
+            Bytes::copy_from_slice(&current_ping.to_le_bytes()),
+        )
+    }
+
+    pub fn on_ping_sent(&mut self, id: u64, time: Instant) {
+        self.pings.insert(id, time);
+        trace!(id = %id, "sending ping with id");
     }
     pub fn on_pong_receive(&mut self, bytes: &[u8], time: Instant) {
         if bytes.len() < size_of::<u64>() {
@@ -144,9 +149,10 @@ mod tests {
     use super::*;
 
     fn sample(controller: &mut DelayController, sent: Instant, rtt_ms: u64) -> Instant {
-        let id = controller.on_ping_send(sent);
+        let (id, bytes) = controller.next_ping();
+        controller.on_ping_sent(id, sent);
         let received = sent + Duration::from_millis(rtt_ms);
-        controller.on_pong_receive(&id, received);
+        controller.on_pong_receive(&bytes, received);
         received
     }
 
@@ -174,12 +180,25 @@ mod tests {
         let start = Instant::now();
         let now = sample(&mut controller, start, 20);
 
-        controller.on_ping_send(now);
+        let (id, _) = controller.next_ping();
+        controller.on_ping_sent(id, now);
         assert!(matches!(
             controller.delay_state(now + Duration::from_millis(600)),
             DelayState::Severe
         ));
         assert!(controller.is_stalled(now + Duration::from_millis(600)));
         assert!(!controller.is_stalled(now + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn unsent_ping_does_not_count_as_delay() {
+        let mut controller = DelayController::default();
+        let start = Instant::now();
+        let now = sample(&mut controller, start, 20);
+
+        let _unsent = controller.next_ping();
+        let later = now + Duration::from_millis(600);
+        assert!(matches!(controller.delay_state(later), DelayState::Normal));
+        assert!(!controller.is_stalled(later));
     }
 }

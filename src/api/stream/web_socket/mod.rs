@@ -349,10 +349,12 @@ async fn ws_loop(
             }
             // delay controller
             _ = ping_ticker.tick(), if !ws_stopped => {
-                let bytes = delay_controller.on_ping_send(Instant::now());
+                let now = Instant::now();
+                let (ping_id, bytes) = delay_controller.next_ping();
 
                 match ws_sender.try_send(WsData::Ping(bytes)) {
-                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Ok(()) => delay_controller.on_ping_sent(ping_id, now),
+                    Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Closed(_)) => {
                         warn!("failed to send ping");
                         break;
