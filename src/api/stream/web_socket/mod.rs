@@ -45,8 +45,6 @@ const REBASE_AFTER: Duration = Duration::from_millis(500);
 const RESUME_GRACE: Duration = Duration::from_millis(300);
 /// Media is real-time data; a longer queue only adds latency and memory use.
 const WS_MEDIA_QUEUE_CAPACITY: usize = 16;
-/// Telemetry is useful for adaptation, but must not crowd out control packets.
-const WS_TELEMETRY_QUEUE_CAPACITY: usize = 4;
 /// Small control-only queue slots. Control packets are tiny, so this adds little
 /// memory while keeping state changes deliverable when media congests the queue.
 const WS_CONTROL_QUEUE_CAPACITY: usize = 8;
@@ -61,7 +59,6 @@ enum WsData {
 
 struct WsQueues {
     media: mpsc::Sender<WsData>,
-    telemetry: mpsc::Sender<WsData>,
     control: mpsc::Sender<WsData>,
 }
 
@@ -154,15 +151,13 @@ async fn handle_ws(
     info!(response = ?response, "sending response to client");
 
     let (media_sender, mut media_receiver) = mpsc::channel(WS_MEDIA_QUEUE_CAPACITY);
-    let (telemetry_sender, mut telemetry_receiver) = mpsc::channel(WS_TELEMETRY_QUEUE_CAPACITY);
     let (control_sender, mut control_receiver) = mpsc::channel(WS_CONTROL_QUEUE_CAPACITY);
     spawn(
         async move {
             let mut media_open = true;
-            let mut telemetry_open = true;
             let mut control_open = true;
 
-            while media_open || telemetry_open || control_open {
+            while media_open || control_open {
                 select! {
                     biased;
                     data = control_receiver.recv(), if control_open => {
@@ -173,16 +168,6 @@ async fn handle_ws(
                                 }
                             }
                             None => control_open = false,
-                        }
-                    }
-                    data = telemetry_receiver.recv(), if telemetry_open => {
-                        match data {
-                            Some(data) => {
-                                if !write_ws_data(&mut ws_sender, data).await {
-                                    break;
-                                }
-                            }
-                            None => telemetry_open = false,
                         }
                     }
                     data = media_receiver.recv(), if media_open => {
@@ -205,7 +190,6 @@ async fn handle_ws(
 
     let ws_queues = WsQueues {
         media: media_sender,
-        telemetry: telemetry_sender,
         control: control_sender,
     };
 
@@ -379,7 +363,7 @@ async fn ws_loop(
                 let now = Instant::now();
                 let (ping_id, bytes) = delay_controller.next_ping();
 
-                match ws_queues.telemetry.try_send(WsData::Ping(bytes)) {
+                match ws_queues.media.try_send(WsData::Ping(bytes)) {
                     Ok(()) => delay_controller.on_ping_sent(ping_id, now),
                     Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Closed(_)) => {
@@ -487,7 +471,7 @@ fn send_ws_message(queues: &WsQueues, message: WebSocketClientboundMessage) -> b
         WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayStats(_))
     );
     let sender = if droppable {
-        &queues.telemetry
+        &queues.media
     } else {
         &queues.control
     };
