@@ -1,4 +1,4 @@
-use actix_web::{dev::HttpServiceFactory, services, web};
+use actix_web::{dev::HttpServiceFactory, middleware::DefaultHeaders, services, web};
 
 use crate::api::{
     app::{get_app_image, get_apps},
@@ -9,7 +9,10 @@ use crate::api::{
     stream::{
         web_socket::web_socket_stream,
         web_transport::web_transport_config,
-        webrtc::{webrtc_delete, webrtc_get, webrtc_options, webrtc_patch, webrtc_post},
+        webrtc::{
+            webrtc_delete, webrtc_get, webrtc_ice_candidates, webrtc_options, webrtc_patch,
+            webrtc_post,
+        },
     },
 };
 
@@ -22,6 +25,7 @@ pub mod stream;
 
 pub fn api_service() -> impl HttpServiceFactory {
     web::scope("/api")
+        .wrap(DefaultHeaders::new().add(("Cache-Control", "private, no-store")))
         .service(get_user)
         .service(services![
             list_hosts,
@@ -40,6 +44,7 @@ pub fn api_service() -> impl HttpServiceFactory {
         .service(web::scope("/host/stream/webrtc").service(services![
             webrtc_options,
             webrtc_get,
+            webrtc_ice_candidates,
             webrtc_post,
             webrtc_patch,
             webrtc_delete,

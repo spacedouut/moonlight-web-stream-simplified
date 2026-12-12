@@ -1,3 +1,4 @@
+use crate::api::stream::telemetry::VideoFrameOwner;
 use std::{collections::HashMap, mem::swap, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
@@ -87,10 +88,7 @@ impl CodecPayloader {
                 payloader.payload_nalu_into(nalu, mtu, payloads);
                 Ok(())
             }
-            Self::H265(payloader) => {
-                payloads.extend(payloader.payload(mtu, nalu)?);
-                Ok(())
-            }
+            Self::H265(payloader) => payloader.payload_nalu_into(nalu, mtu, payloads),
             Self::Av1(_) => unreachable!("av1 frames are packetized as a unit"),
         }
     }
@@ -104,15 +102,6 @@ impl CodecPayloader {
             Self::Av1(payloader) => payloader.payload(mtu, frame),
             Self::H264(_) | Self::H265(_) => unreachable!("annex b frames are packetized per nalu"),
         }
-    }
-}
-
-/// Keeps the frame's shared allocation alive while RTP payloaders slice it.
-struct VideoFrameOwner(OwnedVideoFrame);
-
-impl AsRef<[u8]> for VideoFrameOwner {
-    fn as_ref(&self) -> &[u8] {
-        self.0.raw()
     }
 }
 
@@ -160,6 +149,7 @@ impl VideoChannel {
         &mut self,
         setup: VideoSetup,
         peer: &dyn PeerConnection,
+        flex_fec: bool,
     ) -> Result<(), AppError> {
         let mut new_state = State::Panic;
         swap(&mut new_state, &mut self.state);
@@ -175,9 +165,15 @@ impl VideoChannel {
         RustCryptoBackend.random_bytes(&mut ssrc)?;
         let ssrc = SSRC::from_ne_bytes(ssrc);
 
-        let mut fec_ssrc = [0; 4];
-        RustCryptoBackend.random_bytes(&mut fec_ssrc)?;
-        let fec_ssrc = SSRC::from_ne_bytes(fec_ssrc);
+        let fec = if flex_fec {
+            let mut fec_ssrc = [0; 4];
+            RustCryptoBackend.random_bytes(&mut fec_ssrc)?;
+            Some(RTCRtpFecParameters {
+                ssrc: SSRC::from_ne_bytes(fec_ssrc),
+            })
+        } else {
+            None
+        };
 
         let payload_type = codec.payload_type;
         let clock_rate = codec.rtp_codec.clock_rate;
@@ -192,7 +188,7 @@ impl VideoChannel {
             vec![RTCRtpEncodingParameters {
                 rtp_coding_parameters: RTCRtpCodingParameters {
                     ssrc: Some(ssrc),
-                    fec: Some(RTCRtpFecParameters { ssrc: fec_ssrc }),
+                    fec,
                     ..Default::default()
                 },
                 codec: codec.rtp_codec.clone(),
@@ -223,6 +219,7 @@ impl VideoChannel {
         spawn(
             async move {
                 let mut sequence_number = 0u16;
+                let mut payloads = Vec::new();
 
                 while let Some(message) = frame_receiver.recv().await {
                     let frame = match message {
@@ -237,8 +234,6 @@ impl VideoChannel {
                     let timestamp =
                         (frame.metadata.timestamp.as_nanos() * clock_rate as u128 / 1_000_000_000)
                             as u32;
-
-                    let mut payloads = Vec::with_capacity(10);
 
                     // Create RTP Packets based on codec
                     match format {
@@ -257,7 +252,7 @@ impl VideoChannel {
                                 } else if buffer.data.starts_with(&[0, 0, 0, 1]) {
                                     &buffer.data[4..]
                                 } else {
-                                    warn!(data_start = ?buffer.data[0..10], "got h264 or h265 annex b data without a 3 or 4 byte start code");
+                                    warn!(data_start = ?buffer.data[..buffer.data.len().min(10)], "got h264 or h265 annex b data without a 3 or 4 byte start code");
                                     buffer.data
                                 };
 
@@ -295,7 +290,7 @@ impl VideoChannel {
                     }
 
                     let len = payloads.len();
-                    for (i, payload) in payloads.into_iter().enumerate() {
+                    for (i, payload) in payloads.drain(..).enumerate() {
                         sequence_number = sequence_number.wrapping_add(1);
 
                         let is_last = i == len - 1;

@@ -114,6 +114,8 @@ pub struct WebRtcConfig {
     pub nat_1to1: Option<WebRtcNat1To1Mapping>,
     #[serde(default = "default_include_loopback_candidates")]
     pub include_loopback_candidates: bool,
+    #[serde(default = "default_flex_fec")]
+    pub flex_fec: bool,
 }
 
 impl Default for WebRtcConfig {
@@ -124,8 +126,13 @@ impl Default for WebRtcConfig {
             port_range: None,
             nat_1to1: None,
             include_loopback_candidates: default_include_loopback_candidates(),
+            flex_fec: default_flex_fec(),
         }
     }
+}
+
+fn default_flex_fec() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +273,8 @@ pub struct MoonlightConfig {
     pub default_http_port: u16,
     #[serde(default = "default_pair_device_name")]
     pub pair_device_name: String,
+    #[serde(default = "default_audio_encryption")]
+    pub audio_encryption: bool,
 }
 
 impl Default for MoonlightConfig {
@@ -273,6 +282,7 @@ impl Default for MoonlightConfig {
         Self {
             default_http_port: default_moonlight_http_port(),
             pair_device_name: default_pair_device_name(),
+            audio_encryption: default_audio_encryption(),
         }
     }
 }
@@ -283,4 +293,8 @@ fn default_moonlight_http_port() -> u16 {
 
 fn default_pair_device_name() -> String {
     "roth".to_string()
+}
+
+fn default_audio_encryption() -> bool {
+    true
 }

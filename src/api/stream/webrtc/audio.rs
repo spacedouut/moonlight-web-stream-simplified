@@ -16,7 +16,7 @@ use rtc::{
 };
 use tokio::{
     spawn,
-    sync::mpsc::{UnboundedSender, unbounded_channel},
+    sync::mpsc::{Sender, channel},
 };
 use tracing::{Instrument, debug_span, info, trace, warn};
 use webrtc::{
@@ -29,7 +29,7 @@ use crate::{api::stream::webrtc::opus_codec, app::AppError};
 // TODO: add audio over unreliable data channels using AudioStream and AudioPayloader
 
 pub struct AudioChannel {
-    frame_sender: UnboundedSender<AudioFrame<Bytes>>,
+    frame_sender: Sender<AudioFrame<Bytes>>,
 }
 
 impl AudioChannel {
@@ -70,7 +70,7 @@ impl AudioChannel {
 
         info!(audio_config = ?config, codec = ?codec, "finished audio track setup");
 
-        let (frame_sender, mut frame_receiver) = unbounded_channel::<AudioFrame<Bytes>>();
+        let (frame_sender, mut frame_receiver) = channel::<AudioFrame<Bytes>>(16);
 
         spawn(
             async move {
@@ -145,6 +145,6 @@ impl AudioChannel {
     }
 
     pub fn on_frame(&mut self, frame: AudioFrame<Bytes>) {
-        let _ = self.frame_sender.send(frame);
+        let _ = self.frame_sender.try_send(frame);
     }
 }

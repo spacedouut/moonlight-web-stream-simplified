@@ -1,5 +1,4 @@
 use bytes::{Bytes, BytesMut};
-use rtc::rtp::packetizer::Payloader;
 
 #[derive(Debug, Clone, Copy)]
 pub struct NalHeader {
@@ -241,22 +240,23 @@ pub struct H265Payloader {
 }
 
 impl H265Payloader {
-    fn build_single_packet(nalu: Bytes) -> Bytes {
-        nalu
-    }
-
-    fn build_fragmented_packets(mut nal_header: NalHeader, nalu: &Bytes, mtu: usize) -> Vec<Bytes> {
+    fn build_fragmented_packets(
+        mut nal_header: NalHeader,
+        nalu: &Bytes,
+        mtu: usize,
+        packets: &mut Vec<Bytes>,
+    ) {
         let nal_unit_type = nal_header.nal_unit_type;
         nal_header.nal_unit_type = NalUnitType::FragmentationUnit;
         let nal_header = nal_header.serialize();
 
         let nal_payload = &nalu[2..];
 
-        let mut nal_fragments = nal_payload
-            .chunks(mtu - NalHeader::SIZE - FuHeader::SIZE)
-            .peekable();
-
-        let mut packets = Vec::with_capacity((nal_payload.len() / mtu) + 1);
+        let header_size = NalHeader::SIZE + FuHeader::SIZE;
+        let fragments = nal_payload.chunks(mtu - header_size);
+        let mut packet = BytesMut::with_capacity(nal_payload.len() + fragments.len() * header_size);
+        packets.reserve(fragments.len());
+        let mut nal_fragments = fragments.peekable();
         let mut is_first = true;
         while let Some(nal_fragment) = nal_fragments.next() {
             let mut fu_header = FuHeader {
@@ -273,17 +273,12 @@ impl H265Payloader {
                 fu_header.end = true;
             }
 
-            let mut packet =
-                BytesMut::with_capacity(NalHeader::SIZE + FuHeader::SIZE + nal_fragment.len());
-
             packet.extend_from_slice(nal_header.as_slice());
             packet.extend_from_slice(&[fu_header.serialize()]);
             packet.extend_from_slice(nal_fragment);
 
-            packets.push(packet.freeze());
+            packets.push(packet.split().freeze());
         }
-
-        packets
     }
 
     fn build_aggregation_packet(nalus: &[&Bytes], mtu: usize) -> Bytes {
@@ -322,10 +317,13 @@ impl H265Payloader {
 
         aggr_packet.freeze()
     }
-}
 
-impl Payloader for H265Payloader {
-    fn payload(&mut self, mtu: usize, b: &Bytes) -> Result<Vec<Bytes>, webrtc::error::Error> {
+    pub fn payload_nalu_into(
+        &mut self,
+        b: &Bytes,
+        mtu: usize,
+        packets: &mut Vec<Bytes>,
+    ) -> Result<(), webrtc::error::Error> {
         if b.len() < 2 {
             return Err(webrtc::error::Error::ErrBufferTooSmall);
         }
@@ -349,39 +347,47 @@ impl Payloader for H265Payloader {
             let packet = Self::build_aggregation_packet(&[vps_nalu, sps_nalu, pps_nalu], mtu);
 
             if packet.len() <= mtu {
-                self.vps_nalu.take();
-                self.sps_nalu.take();
-                self.pps_nalu.take();
-
-                return Ok(vec![packet]);
+                packets.push(packet);
             } else {
-                let packets = vec![
-                    Self::build_single_packet(vps_nalu.clone()),
-                    Self::build_single_packet(sps_nalu.clone()),
-                    Self::build_single_packet(pps_nalu.clone()),
-                ];
-
-                self.vps_nalu.take();
-                self.sps_nalu.take();
-                self.pps_nalu.take();
-
-                return Ok(packets);
+                packets.extend([vps_nalu.clone(), sps_nalu.clone(), pps_nalu.clone()]);
             }
-        } else if matches!(
+            self.vps_nalu.take();
+            self.sps_nalu.take();
+            self.pps_nalu.take();
+            return Ok(());
+        }
+        if matches!(
             header.nal_unit_type,
             NalUnitType::VpsNut | NalUnitType::SpsNut | NalUnitType::PpsNut
         ) {
-            return Ok(vec![]);
+            return Ok(());
         }
 
         if b.len() <= mtu {
-            Ok(vec![Self::build_single_packet(b.clone())])
+            packets.push(b.clone());
+        } else if mtu > NalHeader::SIZE + FuHeader::SIZE {
+            Self::build_fragmented_packets(header, b, mtu, packets);
         } else {
-            Ok(Self::build_fragmented_packets(header, b, mtu))
+            return Err(webrtc::error::Error::ErrBufferTooSmall);
         }
+        Ok(())
     }
+}
 
-    fn clone_to(&self) -> Box<dyn Payloader> {
-        Box::new(self.clone())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_nal_keeps_payload_and_boundary_flags() {
+        let nal = Bytes::from_static(&[2, 1, 10, 11, 12, 13, 14, 15, 16]);
+        let mut packets = Vec::new();
+        H265Payloader::default()
+            .payload_nalu_into(&nal, 6, &mut packets)
+            .expect("packetize HEVC");
+        assert_eq!(packets.len(), 3);
+        assert_eq!(&packets[0][..], &[98, 1, 129, 10, 11, 12]);
+        assert_eq!(&packets[1][..], &[98, 1, 1, 13, 14, 15]);
+        assert_eq!(&packets[2][..], &[98, 1, 65, 16]);
     }
 }

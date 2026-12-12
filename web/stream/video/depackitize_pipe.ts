@@ -32,7 +32,7 @@ export class DepacketizeVideoPipe implements DataPipe {
         addPipePassthrough(this)
     }
 
-    submitPacket(buffer: Uint8Array) {
+    submitPacket(buffer: Uint8Array, ownsBuffer = false) {
         const header = parseVideoFrameHeader(buffer)
         if (!header) {
             return
@@ -50,10 +50,8 @@ export class DepacketizeVideoPipe implements DataPipe {
             data,
             durationMicroseconds: duration,
             timestampMicroseconds: timestamp,
-        })
+        }, ownsBuffer)
         this.lastTimestampMicroseconds = timestamp
-
-        addPipePassthrough(this)
     }
 
     setup(setup: VideoRendererSetup) {

@@ -1,31 +1,27 @@
-use crate::api::stream::PACKET_SIZE;
 use crate::api::stream::webrtc::audio::AudioChannel;
 use crate::api::stream::webrtc::control::ControlChannel;
 use crate::api::stream::webrtc::ext_color_space::COLOR_SPACE_URI;
 use crate::api::stream::webrtc::forward_interceptor::RtcpForwarderInterceptor;
 use crate::api::stream::webrtc::stream::webrtc_loop;
 use crate::api::stream::webrtc::video::{VideoChannel, video_rtcp_feedback};
+use crate::api::stream::{PACKET_SIZE, host_encryption_flags};
 use crate::config::{PortRange, WebRtcConfig};
 use actix_web::HttpRequest;
 use actix_web::body::BoxBody;
-use actix_web::web::{Data, Path};
+use actix_web::web::{Data, Path, Query};
 use actix_web::{
     HttpResponse, HttpResponseBuilder, delete, get, http::StatusCode, http::header, options, patch,
     post,
 };
 use async_trait::async_trait;
-use moonlight_common::AppId;
 use moonlight_common::crypto::rustcrypto::RustCryptoBackend;
 use moonlight_common::stream::audio::AudioConfig;
 use moonlight_common::stream::control::ActiveGamepads;
-use moonlight_common::stream::proto::MoonlightStreamSetup;
 use moonlight_common::stream::tokio::MoonlightStream;
 use moonlight_common::stream::video::{
     ColorRange, ColorSpace, VideoCapabilities, VideoFormat, VideoFormats,
 };
-use moonlight_common::stream::{
-    AesIv, AesKey, EncryptionFlags, MoonlightStreamSettings, StreamingConfig,
-};
+use moonlight_common::stream::{AesIv, AesKey, MoonlightStreamSettings, StreamingConfig};
 use moonlight_common::webrtc::answer::WebRTCSessionAnswer;
 use moonlight_common::webrtc::header::WebRTCLinkHeader;
 use moonlight_common::webrtc::offer::WebRTCSessionOffer;
@@ -38,12 +34,12 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RtpCodecKind,
 };
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{self};
+use tokio::sync::{Notify, watch};
 use tokio::time::sleep;
 use tokio::{select, spawn};
 use tracing::{Instrument, debug, debug_span, error, info, instrument, warn};
@@ -51,7 +47,7 @@ use webrtc::data_channel::DataChannel;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
-    RTCPeerConnectionState, RTCSessionDescription, SettingEngineBuilder,
+    RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription, SettingEngineBuilder,
     register_default_interceptors,
 };
 
@@ -59,8 +55,11 @@ use crate::api::stream::webrtc::convert::into_webrtc_ice_candidate;
 use crate::api::stream::webrtc::ice_servers::generate_ice_servers;
 use crate::app::App;
 use crate::app::AppError;
-use crate::app::stream::{ExternalStreamEvent, Stream, StreamId};
-use crate::app::{auth::AuthUser, host::HostId};
+use crate::app::stream::{ExternalStreamEvent, IceGathering, Stream, StreamId};
+use crate::app::{
+    auth::AuthUser,
+    host::{AppId, HostId},
+};
 
 const FLEX_FEC_PAYLOAD_TYPE: u8 = 49;
 
@@ -126,7 +125,10 @@ fn opus_codec() -> RTCRtpCodec {
     }
 }
 
-fn create_media_engine(video_formats: &HashMap<VideoFormat, RTCRtpCodecParameters>) -> MediaEngine {
+fn create_media_engine(
+    video_formats: &HashMap<VideoFormat, RTCRtpCodecParameters>,
+    flex_fec: bool,
+) -> MediaEngine {
     // The media engine contains all supported codecs this peer has
     let mut media_engine = MediaEngine::default();
 
@@ -148,22 +150,24 @@ fn create_media_engine(video_formats: &HashMap<VideoFormat, RTCRtpCodecParameter
             .expect("register video codec");
     }
 
-    // register flex fec
-    media_engine
-        .register_codec(
-            RTCRtpCodecParameters {
-                rtp_codec: RTCRtpCodec {
-                    mime_type: MIME_TYPE_FLEX_FEC03.to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "repair-window=10000000".to_owned(),
-                    rtcp_feedback: video_rtcp_feedback(),
+    if flex_fec {
+        // register flex fec
+        media_engine
+            .register_codec(
+                RTCRtpCodecParameters {
+                    rtp_codec: RTCRtpCodec {
+                        mime_type: MIME_TYPE_FLEX_FEC03.to_owned(),
+                        clock_rate: 90000,
+                        channels: 0,
+                        sdp_fmtp_line: "repair-window=10000000".to_owned(),
+                        rtcp_feedback: video_rtcp_feedback(),
+                    },
+                    payload_type: FLEX_FEC_PAYLOAD_TYPE,
                 },
-                payload_type: FLEX_FEC_PAYLOAD_TYPE,
-            },
-            RtpCodecKind::Video,
-        )
-        .expect("register flex-fec-03 codec");
+                RtpCodecKind::Video,
+            )
+            .expect("register flex-fec-03 codec");
+    }
 
     // register extensions
     const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
@@ -215,14 +219,16 @@ fn create_setting_engine(config: &WebRtcConfig) -> SettingEngineBuilder {
             Some(Duration::from_secs(15)),
             Some(Duration::from_secs(2)),
         )
-        .with_network_types(vec![NetworkType::Udp4])
+        .with_network_types(vec![NetworkType::Udp4, NetworkType::Udp6])
         // Answer with a=setup:passive so the browser sends the DTLS ClientHello.
         .with_answering_dtls_role(RTCDtlsRole::Server)
 }
 
 struct WebRtcHandler {
     on_ice_gathering_finished: Notify,
-    on_data_channel_sender: mpsc::UnboundedSender<Arc<dyn DataChannel>>,
+    on_ice_candidate_ready: Notify,
+    ice_gathering: watch::Sender<IceGathering>,
+    on_data_channel_sender: mpsc::Sender<Arc<dyn DataChannel>>,
     peer_state: Mutex<RTCPeerConnectionState>,
 }
 
@@ -238,12 +244,24 @@ impl PeerConnectionEventHandler for WebRtcHandler {
         info!(state = %state, "ice gathering state changed");
 
         if matches!(state, RTCIceGatheringState::Complete) {
+            self.ice_gathering
+                .send_modify(|state| state.complete = true);
             self.on_ice_gathering_finished.notify_one();
         }
     }
 
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        if let Ok(candidate) = event.candidate.to_json() {
+            self.ice_gathering
+                .send_modify(|state| state.candidates.push(candidate.candidate));
+            self.on_ice_candidate_ready.notify_one();
+        }
+    }
+
     async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
-        let _ = self.on_data_channel_sender.send(data_channel);
+        if self.on_data_channel_sender.try_send(data_channel).is_err() {
+            warn!("dropping data channel notification because the queue is closed or full");
+        }
     }
 }
 
@@ -268,12 +286,8 @@ pub async fn webrtc_post(
     let host_id = HostId(host_id);
 
     // Get host
-    let mut host = app.host(&user, host_id).await?;
+    let host = app.host(&user, host_id).await?;
     let host = host.use_host().await?;
-
-    if !host.is_paired().await? {
-        return Err(AppError::HostNotPaired);
-    }
 
     // Get app
     let app_id = AppId(session.app_id);
@@ -331,7 +345,7 @@ pub async fn webrtc_post(
         bitrate: session.bitrate,
         packet_size: PACKET_SIZE,
         // There's not need to encrypt video
-        encryption_flags: EncryptionFlags::AUDIO | EncryptionFlags::FOUNDATION_MICROPHONE,
+        encryption_flags: host_encryption_flags(&app),
         streaming_remotely: StreamingConfig::Auto,
         sops: true,
         hdr: session.hdr,
@@ -347,35 +361,26 @@ pub async fn webrtc_post(
         enable_mic: microphone_enabled,
     };
 
-    // Adjust settings
-    let server_version = host.version().await?;
-    let gfe_version = host.gfe_version().await?;
-    let server_codec_mode_support = host.server_codec_mode_support().await?;
-    settings.adjust_for_server(server_version, &gfe_version, server_codec_mode_support)?;
-
     // Generate key and iv
     let aes_key = AesKey::new_random(&RustCryptoBackend)?;
     let aes_iv = AesIv::new_random(&RustCryptoBackend)?;
 
-    // Create media engine
-    let mut media_engine = create_media_engine(video_channel.supported_video_formats());
-
-    // Interceptor Registry
-    let interceptor_registry = register_default_interceptors(
-        Registry::new()
-            // 1 FEC packet per 5 media packets, the same 20% Moonlight uses by default
-            .with(
-                Slot::FecEncoder,
-                FlexFec03SendBuilder::default()
-                    .with_num_media_packets(5)
-                    .with_num_fec_packets(1)
-                    .build(),
-            )
-            // PLI and FIR only reach the track with this, see https://github.com/webrtc-rs/webrtc/blob/deaddd32dc4f5f6da06c6267e1bf2e25a64fe222/examples/rtcp-processing/rtcp-processing.rs
-            .with(Slot::from(14_000), RtcpForwarderInterceptor::default()),
-        &mut media_engine,
-    )
-    .expect("register default interceptors");
+    let flex_fec = app.config().webrtc.flex_fec;
+    let mut media_engine = create_media_engine(video_channel.supported_video_formats(), flex_fec);
+    // PLI and FIR need this interceptor to reach the track.
+    let mut registry =
+        Registry::new().with(Slot::from(14_000), RtcpForwarderInterceptor::default());
+    if flex_fec {
+        registry = registry.with(
+            Slot::FecEncoder,
+            FlexFec03SendBuilder::default()
+                .with_num_media_packets(5)
+                .with_num_fec_packets(1)
+                .build(),
+        );
+    }
+    let interceptor_registry = register_default_interceptors(registry, &mut media_engine)
+        .expect("register default interceptors");
 
     let peer_app = app.clone();
     let peer_offer = offer.clone();
@@ -408,15 +413,19 @@ pub async fn webrtc_post(
         } else {
             0
         };
-        let local_addrs = vec![SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), port)];
+        let local_addrs = vec![
+            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port),
+        ];
 
         // Initialize senders and receivers for events
-        let (on_data_channel_sender, on_data_channel) =
-            mpsc::unbounded_channel::<Arc<dyn DataChannel>>();
+        let (on_data_channel_sender, on_data_channel) = mpsc::channel::<Arc<dyn DataChannel>>(32);
 
         let handler = Arc::new(WebRtcHandler {
             peer_state: Mutex::new(RTCPeerConnectionState::New),
             on_ice_gathering_finished: Notify::new(),
+            on_ice_candidate_ready: Notify::new(),
+            ice_gathering: watch::Sender::new(IceGathering::default()),
             on_data_channel_sender,
         });
 
@@ -460,25 +469,10 @@ pub async fn webrtc_post(
 
     let launch_host = host.clone();
     let launch_future = async move {
-        info!(settings = ?settings, "starting stream");
-
-        let apps = launch_host.app_list().await?;
-        let app_title = apps
-            .into_iter()
-            .find(|app| app.id == app_id)
-            .map(|app| app.title);
-
-        let config = launch_host
-            .start_stream(
-                app_id,
-                &settings,
-                aes_key,
-                aes_iv,
-                // TODO: replace with normal `MoonlightStream::launch`
-                MoonlightStreamSetup::launch_query_parameters(),
-            )
+        let (config, app_title) = launch_host
+            .start_stream(app_id, &mut settings, aes_key, aes_iv)
             .await?;
-
+        info!(settings = ?settings, "starting stream");
         info!(config = ?config, "connecting to host");
 
         let moonlight_stream = match MoonlightStream::connect(
@@ -528,7 +522,7 @@ pub async fn webrtc_post(
         }
     };
     if let Err(err) = video_channel
-        .on_video_format_selected(moonlight_stream.video_setup(), &*peer)
+        .on_video_format_selected(moonlight_stream.video_setup(), &*peer, flex_fec)
         .await
     {
         error!(error = %err, "failed to add video track to webrtc peer");
@@ -604,15 +598,18 @@ pub async fn webrtc_post(
         .instrument(debug_span!("moonlight stream"))
     });
 
-    // Wait for ice gathering to complete or 1.5 seconds to pass
+    // Older clients only use candidates in the SDP. The browser can accept a
+    // partial answer and fetch additional candidates while trying the first.
+    let trickle = req
+        .headers()
+        .get("x-moonlight-trickle-ice")
+        .is_some_and(|value| value == "1");
     select! {
         _ = handler.on_ice_gathering_finished.notified() => {},
-        _ = sleep(Duration::from_millis(1500)) => {
-            info!("Couldn't fully gather ice candidates after 1.5 seconds! Sending answer with partial ice candidates.");
-        }
+        _ = handler.on_ice_candidate_ready.notified(), if trickle => {},
+        _ = sleep(Duration::from_millis(1500)) => {},
     }
 
-    // Use the local description with video and audio tracks, control channel and all ice candidates included
     let answer = peer
         .local_description()
         .await
@@ -642,14 +639,15 @@ pub async fn webrtc_post(
 
     // Add stream to the list of streams
     let (event_sender, mut event_receiver) = mpsc::channel(20);
-    let stream = match Stream::new(&app, user, event_sender).await {
-        Ok(value) => value,
-        Err(err) => {
-            // TODO: cleanup the stream
+    let stream =
+        match Stream::new(&app, user, event_sender, handler.ice_gathering.subscribe()).await {
+            Ok(value) => value,
+            Err(err) => {
+                // TODO: cleanup the stream
 
-            return Err(err);
-        }
-    };
+                return Err(err);
+            }
+        };
     let stream_id = stream.id();
     debug!(stream_id = ?stream_id, "registered stream inside of the app");
 
@@ -725,7 +723,28 @@ pub async fn webrtc_post(
         format!("{path_prefix}/api/host/stream/webrtc/{}", stream_id.0),
     ));
 
+    if trickle {
+        response.insert_header(("X-Moonlight-Trickle-ICE", "1"));
+    }
     Ok(response.content_type("application/sdp").body(answer))
+}
+
+#[derive(serde::Deserialize)]
+pub struct IceCandidateQuery {
+    offset: usize,
+}
+
+#[get("/{stream_id}")]
+pub async fn webrtc_ice_candidates(
+    app: Data<App>,
+    user: AuthUser,
+    stream_id: Path<u32>,
+    Query(query): Query<IceCandidateQuery>,
+) -> Result<HttpResponse, AppError> {
+    let stream = app
+        .stream_by_id(&user, StreamId(stream_id.into_inner()))
+        .await?;
+    Ok(HttpResponse::Ok().json(stream.ice_candidates(query.offset).await))
 }
 
 #[patch("/{stream_id}")]
@@ -813,17 +832,19 @@ mod tests {
     ) -> (
         Arc<dyn PeerConnection>,
         Arc<WebRtcHandler>,
-        mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
+        mpsc::Receiver<Arc<dyn DataChannel>>,
     ) {
-        let mut media_engine = create_media_engine(&HashMap::new());
+        let mut media_engine = create_media_engine(&HashMap::new(), true);
         let interceptor_registry =
             register_default_interceptors(Registry::new(), &mut media_engine)
                 .expect("register default interceptors");
 
-        let (on_data_channel_sender, on_data_channel) = mpsc::unbounded_channel();
+        let (on_data_channel_sender, on_data_channel) = mpsc::channel(32);
         let handler = Arc::new(WebRtcHandler {
             peer_state: Mutex::new(RTCPeerConnectionState::New),
             on_ice_gathering_finished: Notify::new(),
+            on_ice_candidate_ready: Notify::new(),
+            ice_gathering: watch::Sender::new(IceGathering::default()),
             on_data_channel_sender,
         });
 
@@ -863,7 +884,7 @@ mod tests {
         let (offerer, offerer_handler, _) = create_peer(
             SettingEngineBuilder::new()
                 .with_include_loopback_candidate(true)
-                .with_network_types(vec![NetworkType::Udp4]),
+                .with_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]),
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
         )
         .await;
@@ -939,7 +960,7 @@ mod tests {
         let (offerer, offerer_handler, mut offerer_data_channels) = create_peer(
             SettingEngineBuilder::new()
                 .with_include_loopback_candidate(true)
-                .with_network_types(vec![NetworkType::Udp4]),
+                .with_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]),
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
         )
         .await;
@@ -985,14 +1006,14 @@ mod tests {
             let keys = keys.clone();
             async move { while keys.poll().await.is_some() {} }
         });
-        let (on_stats, mut stats_received) = mpsc::unbounded_channel();
+        let (on_stats, mut stats_received) = mpsc::channel(32);
         spawn(async move {
             while let Some(channel) = offerer_data_channels.recv().await {
                 let on_stats = on_stats.clone();
                 spawn(async move {
                     while let Some(event) = channel.poll().await {
                         if let DataChannelEvent::OnMessage(_) = event {
-                            let _ = on_stats.send(());
+                            let _ = on_stats.send(()).await;
                         }
                     }
                 });
@@ -1003,11 +1024,11 @@ mod tests {
             channel = answerer_data_channels.recv() => channel.expect("data channel"),
             _ = sleep(Duration::from_secs(10)) => panic!("data channel never opened"),
         };
-        let (on_message, mut messages) = mpsc::unbounded_channel();
+        let (on_message, mut messages) = mpsc::channel(32);
         spawn(async move {
             while let Some(event) = relay_keys.poll().await {
                 if let DataChannelEvent::OnMessage(message) = event {
-                    let _ = on_message.send(message.data);
+                    let _ = on_message.send(message.data).await;
                 }
             }
         });
@@ -1020,9 +1041,6 @@ mod tests {
                 id,
                 relay_time_us: 0.0,
             });
-            sleep(Duration::from_millis(2)).await;
-        }
-        for _ in 0..1000 {
             select! {
                 received = stats_received.recv() => received.expect("stats message"),
                 _ = sleep(Duration::from_secs(5)) => panic!("stats stopped arriving"),

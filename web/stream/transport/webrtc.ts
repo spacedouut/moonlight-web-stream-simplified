@@ -22,7 +22,6 @@ const DISCONNECTED_GRACE_MAX_SEC = 15
 // while framesDecoded stays frozen and the receiver PLI-storms. That state
 // recovers only by renegotiating, so poll the inbound stats and treat a stream
 // that keeps receiving packets without decoding any as a disconnect.
-const STALL_CHECK_INTERVAL_MS = 1000
 const DECODE_STALL_TIMEOUT_TICKS = 5
 // The first frame needs a keyframe and decoder setup, which can take several
 // seconds on slow clients, so allow longer before the first frame is decoded.
@@ -42,6 +41,7 @@ export class WebRTCTransport implements Transport {
 
     private peer: RTCPeerConnection
     private location: string | null = null
+    private readonly remoteIce = new AbortController()
 
     private disconnectGraceMs: number
 
@@ -134,6 +134,35 @@ export class WebRTCTransport implements Transport {
             type: "answer",
             sdp: response.answerSdp,
         })
+        if (response.trickleIce && response.location) {
+            void this.receiveRemoteIce(response.location, response.answerSdp)
+        }
+    }
+
+    private async receiveRemoteIce(location: string, answer: string): Promise<void> {
+        const seen = new Set(answer.split(/\r?\n/).filter(line => line.startsWith("a=candidate:")).map(line => line.slice(2)))
+        let offset = 0
+        try {
+            while (!this.remoteIce.signal.aborted) {
+                const separator = location.includes("?") ? "&" : "?"
+                const response = await fetch(`${location}${separator}offset=${offset}`, {
+                    credentials: "include",
+                    signal: this.remoteIce.signal,
+                })
+                if (!response.ok) return
+                const batch: { candidates: string[], next: number, complete: boolean } = await response.json()
+                for (const candidate of batch.candidates) {
+                    if (!seen.has(candidate)) {
+                        await this.peer.addIceCandidate({ candidate, sdpMLineIndex: 0 })
+                        seen.add(candidate)
+                    }
+                }
+                if (batch.complete) return
+                offset = batch.next
+            }
+        } catch (error) {
+            if (!this.remoteIce.signal.aborted) this.logger?.debug(`failed to receive remote ICE candidates: ${error}`)
+        }
     }
 
     private connectData: TransportConnectData | null = null
@@ -185,76 +214,36 @@ export class WebRTCTransport implements Transport {
         }
     }
 
-    private stallCheckInterval: number | null = null
     private lastStallPacketsReceived = 0
     private lastStallFramesDecoded = 0
     private stallTicks = 0
-    private stopStallWatchdog() {
-        if (this.stallCheckInterval != null) {
-            globalObject().clearInterval(this.stallCheckInterval)
-            this.stallCheckInterval = null
-        }
-        this.stallTicks = 0
-        this.lastStallPacketsReceived = 0
-        this.lastStallFramesDecoded = 0
-    }
-    private async checkDecodeStall() {
-        if (this.closed || this.peer.connectionState != "connected") {
-            return
-        }
+    private stallMonitoring = false
 
-        try {
-            let packetsReceived = 0
-            let framesDecoded = 0
-            const stats = await this.peer.getStats()
-            for (const [, stat] of stats) {
-                if (stat.type == "inbound-rtp" && (stat.kind == "video" || stat.mediaType == "video")) {
-                    packetsReceived = Math.max(packetsReceived, stat.packetsReceived ?? 0)
-                    framesDecoded = Math.max(framesDecoded, stat.framesDecoded ?? 0)
-                }
+    private checkDecodeStall(packetsReceived: number, framesDecoded: number) {
+        if (!this.stallMonitoring || this.closed || this.peer.connectionState != "connected") return
+
+        // Quiet links and hidden tabs can legitimately stop decoding.
+        const hidden = typeof document != "undefined" && document.visibilityState != "visible"
+        if (!hidden && packetsReceived > this.lastStallPacketsReceived && framesDecoded <= this.lastStallFramesDecoded) {
+            this.stallTicks++
+            const timeoutTicks = framesDecoded == 0 ? FIRST_FRAME_TIMEOUT_TICKS : DECODE_STALL_TIMEOUT_TICKS
+            if (this.stallTicks >= timeoutTicks) {
+                this.logger?.debug("video decode stalled while packets kept arriving, reconnecting")
+                this.stallMonitoring = false
+                this.onclose?.("disconnect")
             }
-
-            // Only a stream that is still receiving packets is a dead decoder;
-            // no packets at all is a legitimate quiet period, and a hidden tab
-            // legitimately stops decoding.
-            const hidden = typeof document != "undefined" && document.visibilityState != "visible"
-            if (hidden) {
-                this.stallTicks = 0
-            } else if (packetsReceived > this.lastStallPacketsReceived && framesDecoded <= this.lastStallFramesDecoded) {
-                this.stallTicks++
-                const timeoutTicks = framesDecoded == 0 ? FIRST_FRAME_TIMEOUT_TICKS : DECODE_STALL_TIMEOUT_TICKS
-                if (this.stallTicks >= timeoutTicks) {
-                    this.logger?.debug("video decode stalled while packets kept arriving, reconnecting")
-                    this.stopStallWatchdog()
-                    this.onclose?.("disconnect")
-                    return
-                }
-            } else {
-                this.stallTicks = 0
-            }
-
-            this.lastStallPacketsReceived = packetsReceived
-            this.lastStallFramesDecoded = framesDecoded
-        } catch (e) {
-            this.logger?.debug(`decode stall check failed: ${e}`)
-        }
-    }
-    private startStallWatchdog() {
-        if (this.stallCheckInterval == null) {
-            this.lastStallPacketsReceived = 0
-            this.lastStallFramesDecoded = 0
+        } else {
             this.stallTicks = 0
-            this.stallCheckInterval = globalObject().setInterval(() => {
-                this.checkDecodeStall()
-            }, STALL_CHECK_INTERVAL_MS)
         }
+        this.lastStallPacketsReceived = packetsReceived
+        this.lastStallFramesDecoded = framesDecoded
     }
 
     private onStateChange() {
         if (this.peer.connectionState == "connected") {
             this.cancelDisconnectTimer()
             this.wasConnected = true
-            this.startStallWatchdog()
+            this.stallMonitoring = true
 
             this.generateConnectData().then(connectData => {
                 if (this.onconnect) {
@@ -421,7 +410,6 @@ export class WebRTCTransport implements Transport {
         this.closed = true
 
         this.cancelDisconnectTimer()
-        this.stopStallWatchdog()
 
         if (this.iceRetryTimer != null) {
             globalObject().clearTimeout(this.iceRetryTimer)
@@ -430,6 +418,7 @@ export class WebRTCTransport implements Transport {
 
         // Close the peer
         this.controlStream.close()
+        this.remoteIce.abort()
         this.peer.close()
 
         // Delete our current session on the server
@@ -529,6 +518,8 @@ export class WebRTCTransport implements Transport {
         this.lastStatsAt = now
 
         let selectedPairId: string | null = null
+        let packetsReceived = 0
+        let framesDecoded = 0
         for (const [_key, value] of stats) {
             if (value.type == "transport" && typeof value.selectedCandidatePairId == "string") {
                 selectedPairId = value.selectedCandidatePairId
@@ -536,7 +527,9 @@ export class WebRTCTransport implements Transport {
         }
 
         for (const [_key, value] of stats) {
-            if (value.type == "inbound-rtp" && value.kind == "video") {
+            if (value.type == "inbound-rtp" && (value.kind == "video" || value.mediaType == "video")) {
+                packetsReceived = Math.max(packetsReceived, value.packetsReceived ?? 0)
+                framesDecoded = Math.max(framesDecoded, value.framesDecoded ?? 0)
                 out.resolution = `${value.frameWidth}x${value.frameHeight}`
                 out.currentFps = value.framesPerSecond
 
@@ -603,6 +596,8 @@ export class WebRTCTransport implements Transport {
                 if (remote) out.remoteCandidate = `${remote.candidateType} ${remote.protocol}`
             }
         }
+
+        this.checkDecodeStall(packetsReceived, framesDecoded)
 
         if (this.relayStats?.host_rtt_ms != null) {
             out.hostToRelayRttMs = this.relayStats.host_rtt_ms

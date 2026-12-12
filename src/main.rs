@@ -26,7 +26,6 @@ use actix_web::{
     body::MessageBody,
     dev::{ServiceRequest, ServiceResponse},
     http::header::HeaderMap,
-    middleware::{self},
     web::{Data, scope},
 };
 use tracing::{error, info, trace};
@@ -268,15 +267,6 @@ async fn start(config: Config) -> Result<(), anyhow::Error> {
                 .service(
                     scope(&url_path_prefix)
                         .app_data(app.clone())
-                        .wrap(
-                            middleware::DefaultHeaders::new()
-                                .add((
-                                    "Cache-Control",
-                                    "no-store, no-cache, must-revalidate, private",
-                                ))
-                                .add(("Pragma", "no-cache"))
-                                .add(("Expires", "0")),
-                        )
                         .service(api_service())
                         .service(web_config_js_service())
                         .service(web_service()),

@@ -24,6 +24,7 @@ use actix_web::{
     web::{Data, Json},
 };
 use bytes::{Bytes, BytesMut};
+use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use moonlight_common::stream::{
     proto::{
         audio::AudioStreamEvent,
@@ -44,11 +45,7 @@ use rustls::{
 use sha2::{Digest, Sha256};
 use tokio::{
     select,
-    sync::{
-        OwnedSemaphorePermit, Semaphore,
-        mpsc::{self, Sender, error::TrySendError},
-        watch,
-    },
+    sync::mpsc::{self, Sender, error::TrySendError},
     time::{interval, timeout},
 };
 use tracing::{Instrument, debug, debug_span, error, info, instrument, trace, warn};
@@ -62,7 +59,7 @@ use crate::{
         },
         stream::{
             create_control_packet_config, start_moonlight_stream,
-            telemetry::{RelayClock, RelayTelemetry, VIDEO_HEADER_LEN, write_video_header},
+            telemetry::{RelayClock, RelayTelemetry, video_frame_chunks},
         },
     },
     app::{App, AppError, auth::AuthUser},
@@ -76,10 +73,8 @@ const PING_DATAGRAM_LEN: usize = 5;
 const IDR_REQUEST_RETRY: Duration = Duration::from_secs(1);
 
 enum Outgoing {
-    Message(String),
+    Message(Bytes),
     Binary(Bytes),
-    Uni(Bytes),
-    Datagram(Bytes),
 }
 
 enum Incoming {
@@ -268,7 +263,7 @@ impl ResolvesServerCert for AutoCertificateResolver {
 
 const MAX_FRAME: usize = 1 << 20;
 
-async fn read_frame(stream: &mut wtransport::RecvStream) -> Result<Option<Vec<u8>>, AppError> {
+async fn read_frame(stream: &mut wtransport::RecvStream) -> Result<Option<Bytes>, AppError> {
     let mut header = [0; 4];
     stream
         .read_exact(&mut header[..1])
@@ -288,7 +283,7 @@ async fn read_frame(stream: &mut wtransport::RecvStream) -> Result<Option<Vec<u8
         .await
         .map_err(|_| AppError::StreamClosed)?
         .map_err(|_| AppError::StreamClosed)?;
-    Ok(Some(body))
+    Ok(Some(Bytes::from(body)))
 }
 
 pub fn spawn_web_transport_server(
@@ -414,54 +409,23 @@ async fn handle_session(
     };
 
     let (sender, mut sender_rx) = mpsc::channel::<Outgoing>(512);
-    let sender_connection = connection.clone();
-    let uni_semaphore = Arc::new(Semaphore::new(64));
     tokio::spawn(
         async move {
             while let Some(outgoing) = sender_rx.recv().await {
-                match outgoing {
-                    Outgoing::Message(message) => {
-                        let bytes = message.as_bytes();
-                        let mut frame = Vec::with_capacity(5 + bytes.len());
-                        frame.extend_from_slice(&((bytes.len() + 1) as u32).to_be_bytes());
-                        frame.push(0);
-                        frame.extend_from_slice(bytes);
-                        if message_send.write_all(&frame).await.is_err() {
-                            break;
-                        }
-                    }
-                    Outgoing::Binary(bytes) => {
-                        let mut frame = Vec::with_capacity(5 + bytes.len());
-                        frame.extend_from_slice(&((bytes.len() + 1) as u32).to_be_bytes());
-                        frame.push(1);
-                        frame.extend_from_slice(&bytes);
-                        if message_send.write_all(&frame).await.is_err() {
-                            break;
-                        }
-                    }
-                    Outgoing::Datagram(bytes) => {
-                        if sender_connection.send_datagram(bytes).is_err() {
-                            break;
-                        }
-                    }
-                    Outgoing::Uni(bytes) => {
-                        let Ok(permit) = uni_semaphore.clone().try_acquire_owned() else {
-                            trace!("dropping web transport unidirectional frame: too many streams");
-                            continue;
-                        };
-                        let connection = sender_connection.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let Ok(opening) = connection.open_uni().await else {
-                                return;
-                            };
-                            if let Ok(mut stream) = opening.await {
-                                stream.set_priority(AUDIO_STREAM_PRIORITY);
-                                let _ = stream.write_all(&bytes).await;
-                                let _ = stream.finish().await;
-                            }
-                        });
-                    }
+                let (kind, bytes) = match outgoing {
+                    Outgoing::Message(bytes) => (0, bytes),
+                    Outgoing::Binary(bytes) => (1, bytes),
+                };
+                let mut header = [0; 5];
+                header[..4].copy_from_slice(&((bytes.len() + 1) as u32).to_be_bytes());
+                header[4] = kind;
+                if message_send
+                    .quic_stream_mut()
+                    .write_all_chunks(&mut [Bytes::copy_from_slice(&header), bytes])
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
         }
@@ -489,7 +453,7 @@ async fn handle_session(
                                 continue;
                             }
                         },
-                        1 => Incoming::Binary(Bytes::copy_from_slice(payload)),
+                        1 => Incoming::Binary(frame.slice(1..)),
                         kind => {
                             warn!(kind, "received unknown web transport frame kind");
                             continue;
@@ -523,6 +487,7 @@ async fn handle_session(
         })
         .max(1);
     let mut video_sender = VideoSender::new(connection.clone(), max_in_flight_video_frames);
+    let mut audio_streams = FuturesUnordered::new();
     let clock = RelayClock::new();
     let mut telemetry = RelayTelemetry::new();
 
@@ -542,8 +507,13 @@ async fn handle_session(
                         buffer.extend_from_slice(&[WebSocketChannel::AUDIO]);
                         buffer.extend_from_slice(&frame.buffer);
                         if connection.max_datagram_size().is_some_and(|max| buffer.len() <= max) {
-                            Outgoing::Datagram(buffer.into())
-                        } else { Outgoing::Uni(buffer.into()) }
+                            if connection.send_datagram(buffer.freeze()).is_err() {
+                                break;
+                            }
+                        } else if audio_streams.len() < 64 {
+                            audio_streams.push(send_uni(connection.clone(), [buffer.freeze()], AUDIO_STREAM_PRIORITY));
+                        }
+                        continue;
                     }
                     MoonlightStreamEvent::Video(VideoStreamEvent::SignalIdr) => {
                         telemetry.on_host_idr_request();
@@ -554,15 +524,8 @@ async fn handle_session(
                     }
                     MoonlightStreamEvent::Video(VideoStreamEvent::OnFrame(frame)) => {
                         let idr = frame.metadata().frame_type.serialize() == 2;
-                        let raw = frame.raw();
-                        let metadata = frame.metadata();
-                        telemetry.on_frame(&metadata, raw.len());
-                        let mut buffer = BytesMut::with_capacity(1 + VIDEO_HEADER_LEN + raw.len());
-                        buffer.resize(1 + VIDEO_HEADER_LEN, 0);
-                        buffer[0] = WebSocketChannel::VIDEO;
-                        write_video_header(&mut buffer[1..], &metadata, clock.now_us());
-                        buffer.extend_from_slice(raw);
-                        let outcome = video_sender.send(buffer.freeze(), idr);
+                        telemetry.on_frame(&frame.metadata(), frame.raw().len());
+                        let outcome = video_sender.send(video_frame_chunks(frame, clock), idr);
                         if outcome.dropped_backlog {
                             telemetry.on_backlog_drop();
                         }
@@ -588,6 +551,8 @@ async fn handle_session(
                     break;
                 }
             }
+            _ = video_sender.pending.next(), if !video_sender.pending.is_empty() => {}
+            _ = audio_streams.next(), if !audio_streams.is_empty() => {}
             _ = relay_stats_ticker.tick() => {
                 let rtt = stream.estimated_rtt().ok().map(|rtt| (rtt.rtt, rtt.rtt_variance));
                 let stats = telemetry.take(clock.now_us(), rtt, Some(video_sender.in_flight()));
@@ -650,8 +615,7 @@ struct SendOutcome {
 struct VideoSender {
     connection: Connection,
     max_in_flight: usize,
-    in_flight: Arc<Semaphore>,
-    cancel: watch::Sender<()>,
+    pending: FuturesUnordered<BoxFuture<'static, ()>>,
     last_idr_request: Option<Instant>,
 }
 
@@ -660,20 +624,19 @@ impl VideoSender {
         Self {
             connection,
             max_in_flight,
-            in_flight: Arc::new(Semaphore::new(max_in_flight)),
-            cancel: watch::Sender::new(()),
+            pending: FuturesUnordered::new(),
             last_idr_request: None,
         }
     }
 
     fn in_flight(&self) -> u32 {
-        (self.max_in_flight - self.in_flight.available_permits()) as u32
+        self.pending.len() as u32
     }
 
-    fn send(&mut self, frame: Bytes, idr: bool) -> SendOutcome {
+    fn send(&mut self, frame: [Bytes; 2], idr: bool) -> SendOutcome {
         if idr {
             // Everything still in flight precedes this keyframe and is obsolete.
-            self.cancel_in_flight();
+            self.pending.clear();
             self.last_idr_request = None;
         } else if self.last_idr_request.is_some() {
             return SendOutcome {
@@ -682,35 +645,27 @@ impl VideoSender {
             };
         }
 
-        let Ok(permit) = self.in_flight.clone().try_acquire_owned() else {
+        if self.pending.len() >= self.max_in_flight {
             debug!(
                 max_in_flight = self.max_in_flight,
                 "dropping web transport video backlog and requesting idr"
             );
-            self.cancel_in_flight();
+            self.pending.clear();
             return SendOutcome {
                 dropped_backlog: true,
                 request_idr: self.should_request_idr(),
             };
         };
 
-        tokio::spawn(send_video_frame(
+        self.pending.push(Box::pin(send_uni(
             self.connection.clone(),
             frame,
-            self.cancel.subscribe(),
-            permit,
-        ));
+            VIDEO_STREAM_PRIORITY,
+        )));
         SendOutcome {
             dropped_backlog: false,
             request_idr: false,
         }
-    }
-
-    fn cancel_in_flight(&mut self) {
-        self.cancel.send_replace(());
-        // Cancelled frames release permits on the old semaphore once their
-        // streams are reset, so new frames don't wait on them.
-        self.in_flight = Arc::new(Semaphore::new(self.max_in_flight));
     }
 
     fn should_request_idr(&mut self) -> bool {
@@ -726,65 +681,59 @@ impl VideoSender {
     }
 }
 
-async fn send_video_frame(
-    connection: Connection,
-    frame: Bytes,
-    mut cancel: watch::Receiver<()>,
-    _permit: OwnedSemaphorePermit,
-) {
-    let opening = select! {
-        biased;
-        _ = cancel.changed() => return,
-        opening = connection.open_uni() => opening,
-    };
-    let Ok(opening) = opening else {
+// Dropping an unfinished send resets the QUIC stream so a truncated frame
+// cannot be mistaken for a valid frame by the receiver.
+struct PendingStream {
+    stream: wtransport::SendStream,
+    finished: bool,
+}
+
+impl Drop for PendingStream {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.stream.reset(VarInt::from_u32(0));
+        }
+    }
+}
+
+async fn send_uni<const N: usize>(connection: Connection, mut chunks: [Bytes; N], priority: i32) {
+    let Ok(opening) = connection.open_uni().await else {
         return;
     };
-    let mut stream = select! {
-        biased;
-        _ = cancel.changed() => return,
-        stream = opening => match stream {
-            Ok(stream) => stream,
-            Err(_) => return,
-        },
+    let Ok(stream) = opening.await else {
+        return;
     };
-    stream.set_priority(VIDEO_STREAM_PRIORITY);
-
-    let cancelled = select! {
-        biased;
-        _ = cancel.changed() => true,
-        _ = async {
-            if stream.write_all(&frame).await.is_ok() {
-                let _ = stream.finish().await;
-            }
-        } => false,
+    stream.set_priority(priority);
+    let mut send = PendingStream {
+        stream,
+        finished: false,
     };
-    if cancelled {
-        let _ = stream.reset(VarInt::from_u32(0));
+    if send
+        .stream
+        .quic_stream_mut()
+        .write_all_chunks(&mut chunks)
+        .await
+        .is_ok()
+    {
+        send.finished = send.stream.finish().await.is_ok();
     }
 }
 
 fn enqueue(sender: &Sender<Outgoing>, out: Outgoing) -> bool {
     match sender.try_send(out) {
         Ok(()) => true,
-        Err(TrySendError::Full(out)) => match out {
-            Outgoing::Uni(_) | Outgoing::Datagram(_) => {
-                trace!("dropping web transport media frame: outgoing queue is full");
-                true
-            }
-            Outgoing::Message(_) | Outgoing::Binary(_) => {
-                warn!("web transport outgoing queue is full");
-                false
-            }
-        },
+        Err(TrySendError::Full(_)) => {
+            warn!("web transport outgoing queue is full");
+            false
+        }
         Err(TrySendError::Closed(_)) => false,
     }
 }
 
 fn send_message(sender: &Sender<Outgoing>, message: WebSocketClientboundMessage) -> bool {
     trace!(message = ?message, "sending web transport message");
-    if let Ok(text) = serde_json::to_string(&message) {
-        enqueue(sender, Outgoing::Message(text))
+    if let Ok(bytes) = serde_json::to_vec(&message) {
+        enqueue(sender, Outgoing::Message(bytes.into()))
     } else {
         warn!("failed to serialize web transport message");
         false

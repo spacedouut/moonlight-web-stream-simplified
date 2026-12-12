@@ -108,15 +108,15 @@ class WorkerSenderPipe implements DataPipe, FrameVideoRenderer, TrackVideoRender
     submitFrame(videoFrame: VideoFrame): void {
         this.getBase().onWorkerMessage({ videoFrame }, [videoFrame])
     }
-    submitPacket(data: Uint8Array): void {
-        // we don't know if we own this data, so we cannot transfer
-        this.getBase().onWorkerMessage({ data })
+    submitPacket(data: Uint8Array, ownsBuffer = false): void {
+        this.getBase().onWorkerMessage({ data }, ownsBuffer && data.buffer instanceof ArrayBuffer ? [data.buffer] : undefined)
     }
     setTrack(track: MediaStreamTrack): void {
         this.getBase().onWorkerMessage({ track }, [track])
     }
-    submitDecodeUnit(unit: VideoDecodeUnit): void {
-        this.getBase().onWorkerMessage({ videoData: unit })
+    submitDecodeUnit(unit: VideoDecodeUnit, ownsBuffer = false): void {
+        const buffer = unit.data.buffer
+        this.getBase().onWorkerMessage({ videoData: unit }, ownsBuffer && buffer instanceof ArrayBuffer ? [buffer] : undefined)
     }
 }
 

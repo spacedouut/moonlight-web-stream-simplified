@@ -364,12 +364,16 @@ export async function apiWebTransportConfig(api: Api): Promise<WebTransportConfi
 export type WebRTCAnswer = {
     answerSdp: string,
     location: string | null,
+    trickleIce: boolean,
 }
 
 export async function apiWebRTCOffer(api: Api, offerSdp: string): Promise<WebRTCAnswer> {
     const ENDPOINT = "/host/stream/webrtc"
 
     const [url, request] = buildRequest(api, ENDPOINT, POST, { sdp: offerSdp })
+    const headers = new Headers(request.headers)
+    headers.set("X-Moonlight-Trickle-ICE", "1")
+    request.headers = headers
 
     let response
     try {
@@ -397,5 +401,6 @@ export async function apiWebRTCOffer(api: Api, offerSdp: string): Promise<WebRTC
     return {
         answerSdp,
         location,
+        trickleIce: response.headers.get("X-Moonlight-Trickle-ICE") == "1",
     }
 }

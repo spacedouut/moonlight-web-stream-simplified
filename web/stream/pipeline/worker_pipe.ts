@@ -26,25 +26,28 @@ export class WorkerPipe implements WorkerReceiver {
             }
         }
 
-        const sendMessage: ToWorkerMessage = { checkSupport: pipeline }
-        worker.postMessage(sendMessage)
-
-        const info = await new Promise<PipeInfo>((resolve, reject) => {
-            worker.onmessage = (event) => {
-                const message = event.data as ToMainMessage
-
-                if ("checkSupport" in message) {
-                    resolve(message.checkSupport)
-                } else if ("log" in message) {
-                    throw message.log
-                } else {
-                    throw "Failed to get info about worker pipeline because it returned a wrong message"
+        let timeout: number | undefined
+        try {
+            return await new Promise<PipeInfo>((resolve, reject) => {
+                timeout = globalObject().setTimeout(() => resolve({ environmentSupported: false }), 5000)
+                worker.onmessage = (event: MessageEvent<ToMainMessage>) => {
+                    if ("checkSupport" in event.data) {
+                        resolve(event.data.checkSupport)
+                    } else if (!("log" in event.data)) {
+                        reject(new Error("Unexpected worker pipeline probe response"))
+                    }
                 }
-            }
-            worker.onerror = reject
-        })
-
-        return info
+                worker.onerror = reject
+                worker.onmessageerror = reject
+                const message: ToWorkerMessage = { checkSupport: pipeline }
+                worker.postMessage(message)
+            })
+        } catch {
+            return { environmentSupported: false }
+        } finally {
+            globalObject().clearTimeout(timeout)
+            worker.terminate()
+        }
     }
 
     readonly implementationName: string

@@ -316,7 +316,8 @@ impl AppRef {
 pub(crate) struct AppInner {
     config: Config,
     pub(crate) storage: Arc<dyn Storage + Send + Sync>,
-    pub(crate) app_image_cache: RwLock<HashMap<(HostId, AppId), actix_web::web::Bytes>>,
+    pub(crate) host_clients: Mutex<HashMap<HostId, Arc<host::HostClient>>>,
+    pub(crate) app_image_cache: RwLock<HashMap<(HostId, AppId), host::AppImage>>,
     pub(crate) streams: RwLock<HashMap<StreamId, Stream>>,
     pub(crate) ice_server_script_cache:
         Mutex<Option<(Instant, Vec<crate::api::bindings::RtcIceServer>)>>,
@@ -348,6 +349,7 @@ impl App {
             inner: Arc::new(AppInner {
                 storage: create_storage(config.data_storage.clone()).await?,
                 config,
+                host_clients: Default::default(),
                 app_image_cache: Default::default(),
                 streams: Default::default(),
                 ice_server_script_cache: Default::default(),
@@ -450,7 +452,9 @@ impl App {
     }
 
     pub async fn host_delete(&self, host_id: HostId) -> Result<(), AppError> {
+        let mut clients = self.inner.host_clients.lock().await;
         self.inner.storage.remove_host(host_id).await?;
+        clients.remove(&host_id);
         let mut images = self.inner.app_image_cache.write().await;
         images.retain(|(id, _), _| *id != host_id);
         Ok(())

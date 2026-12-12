@@ -48,7 +48,7 @@ pub async fn webrtc_loop(
     mut audio_channel: AudioChannel,
     mut video_channel: VideoChannel,
     mut control_channel: ControlChannel,
-    mut on_data_channel: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
+    mut on_data_channel: mpsc::Receiver<Arc<dyn DataChannel>>,
     handler: &WebRtcHandler,
 ) -> Result<(), AppError> {
     info!("started main webrtc loop");
@@ -178,7 +178,9 @@ pub async fn webrtc_loop(
                     MoonlightStreamEvent::Control(ControlStreamEvent::Packet(packet)) => {
                         if let ControlPacket::ServerTermination { reason } = &packet {
                             info!(?reason, "relaying host termination to browser");
-                            control_channel.send(packet);
+                            if !control_channel.send(packet) {
+                                return Err(AppError::StreamClosed);
+                            }
 
                             // Keep SCTP alive until the viewer has received the message and closed
                             // the channel. Closing the peer right away can drop the queued packet.
@@ -196,7 +198,9 @@ pub async fn webrtc_loop(
                             video_channel.set_hdr_enabled(*enabled, *sunshine);
                         }
 
-                        control_channel.send(packet);
+                        if !control_channel.send(packet) {
+                            return Err(AppError::StreamClosed);
+                        }
                     }
                     _ => {}
                 }

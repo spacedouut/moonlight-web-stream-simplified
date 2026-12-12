@@ -5,7 +5,7 @@ use crate::api::bindings::{
     WebSocketClientboundMessage, WebSocketServerboundMessage,
 };
 use actix_web::{Error, HttpRequest, HttpResponse, get, rt::spawn, web::Payload};
-use actix_ws::{Message, MessageStream, Session};
+use actix_ws::{Item, Message, MessageStream, Session};
 use bytes::{Bytes, BytesMut};
 use moonlight_common::stream::{
     proto::{
@@ -28,7 +28,7 @@ use tracing::{Instrument, debug, debug_span, error, info, instrument, trace, war
 use crate::{
     api::stream::{
         create_control_packet_config, start_moonlight_stream,
-        telemetry::{RelayClock, RelayTelemetry, VIDEO_HEADER_LEN, write_video_header},
+        telemetry::{RelayClock, RelayTelemetry, video_frame_chunks},
         web_socket::delay_controller::{DelayController, DelayState},
     },
     app::{App, AppError, auth::AuthUser},
@@ -54,6 +54,7 @@ mod delay_controller;
 enum WsData {
     Ping(Bytes),
     Bytes(Bytes),
+    Video([Bytes; 2]),
     Text(String),
 }
 
@@ -227,8 +228,6 @@ async fn ws_loop(
             break;
         }
 
-        delay_controller.update(Instant::now());
-
         select! {
             // drive the moonlight stream forward
             result = stream.drive() => {
@@ -312,18 +311,10 @@ async fn ws_loop(
                             continue;
                         }
 
-                        // TODO: avoid using payloading and depayloading the frame like this
-                        let raw = frame.raw();
-                        let metadata = frame.metadata();
-                        telemetry.on_frame(&metadata, raw.len());
+                        telemetry.on_frame(&frame.metadata(), frame.raw().len());
+                        let chunks = video_frame_chunks(frame, clock);
 
-                        let mut buffer = BytesMut::with_capacity(1 + VIDEO_HEADER_LEN + raw.len());
-                        buffer.resize(1 + VIDEO_HEADER_LEN, 0);
-                        buffer[0] = WebSocketChannel::VIDEO;
-                        write_video_header(&mut buffer[1..], &metadata, clock.now_us());
-                        buffer.extend_from_slice(raw);
-
-                        match ws_queues.media.try_send(WsData::Bytes(buffer.freeze())) {
+                        match ws_queues.media.try_send(WsData::Video(chunks)) {
                             Ok(()) => {}
                             Err(TrySendError::Full(_)) => {
                                 telemetry.on_backlog_drop();
@@ -361,6 +352,7 @@ async fn ws_loop(
             // delay controller
             _ = ping_ticker.tick(), if !ws_stopped => {
                 let now = Instant::now();
+                delay_controller.update(now);
                 let (ping_id, bytes) = delay_controller.next_ping();
 
                 match ws_queues.media.try_send(WsData::Ping(bytes)) {
@@ -458,6 +450,13 @@ async fn ws_loop(
 async fn write_ws_data(ws_sender: &mut Session, data: WsData) -> bool {
     match data {
         WsData::Bytes(bytes) => ws_sender.binary(bytes).await.is_ok(),
+        WsData::Video([header, frame]) => {
+            ws_sender
+                .continuation(Item::FirstBinary(header))
+                .await
+                .is_ok()
+                && ws_sender.continuation(Item::Last(frame)).await.is_ok()
+        }
         WsData::Text(text) => ws_sender.text(text).await.is_ok(),
         WsData::Ping(bytes) => ws_sender.ping(&bytes).await.is_ok(),
     }

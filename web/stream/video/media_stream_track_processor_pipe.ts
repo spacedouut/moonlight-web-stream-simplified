@@ -4,12 +4,6 @@ import { addPipePassthrough } from "../pipeline/pipes"
 import { allVideoCodecs } from "../video"
 import { FrameVideoRenderer, TrackVideoRenderer, VideoRendererSetup } from "./index"
 
-function wait(time: number): Promise<void> {
-    return new Promise((resolve, _reject) => {
-        setTimeout(resolve, time)
-    })
-}
-
 export class VideoMediaStreamTrackProcessorPipe implements TrackVideoRenderer {
     static readonly pipeName = "VideoMediaStreamTrackProcessorPipe"
 
@@ -60,7 +54,6 @@ export class VideoMediaStreamTrackProcessorPipe implements TrackVideoRenderer {
                 if (newReader) {
                     this.reader = newReader
                 }
-                await wait(100)
                 continue
             }
 

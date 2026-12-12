@@ -130,7 +130,7 @@ export class WebSocketTransport implements Transport {
                     currentTelemetry()?.onFrameGated()
                     return
                 }
-                this.videoPipeline?.submitPacket(view.subarray(1))
+                this.videoPipeline?.submitPacket(view.subarray(1), true)
                 if (this.videoPipeline && "pollRequestIdr" in this.videoPipeline && typeof this.videoPipeline.pollRequestIdr == "function" && this.videoPipeline.pollRequestIdr()) {
                     this.logger?.debug("requesting idr")
 

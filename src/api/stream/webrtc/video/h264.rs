@@ -84,9 +84,11 @@ impl H264NalPayloader {
             return;
         }
 
+        let fragment_count = (nalu_data_length as usize).div_ceil(max_fragment_size as usize);
+        let mut out =
+            BytesMut::with_capacity(nalu_data_length as usize + fragment_count * FUA_HEADER_SIZE);
         while nalu_data_remaining > 0 {
             let current_fragment_size = max_fragment_size.min(nalu_data_remaining);
-            let mut out = BytesMut::with_capacity(FUA_HEADER_SIZE + current_fragment_size as usize);
 
             out.extend_from_slice(&[FUA_NALU_TYPE | nalu_ref_idc]);
 
@@ -101,7 +103,7 @@ impl H264NalPayloader {
             out.extend_from_slice(
                 &nalu[nalu_data_index as usize..(nalu_data_index + current_fragment_size) as usize],
             );
-            payloads.push(out.freeze());
+            payloads.push(out.split().freeze());
 
             nalu_data_remaining -= current_fragment_size;
             nalu_data_index += current_fragment_size;
