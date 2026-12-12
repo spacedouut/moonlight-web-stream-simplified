@@ -448,6 +448,7 @@ export class WebTransportTransport implements Transport {
     }
 
     async close(): Promise<void> {
+        this.controlStream.close()
         this.transport.close()
         if (!this.closedDispatched) {
             this.closedDispatched = true
@@ -460,12 +461,22 @@ class WebTransportControlStream implements IControlStream {
     onreceive: ((packet: ControlPacket) => void) | null = null
     private batcher = new InputBatcher()
     private batchSendTimeout: number | null = null
+    private closed = false
     constructor(private transport: WebTransportTransport, private config: ControlPacketConfig) { }
+    close(): void {
+        this.closed = true
+        if (this.batchSendTimeout != null) {
+            globalObject().clearTimeout(this.batchSendTimeout)
+            this.batchSendTimeout = null
+        }
+    }
     send(input: ClientInputEvent): void {
+        if (this.closed) return
         for (const packet of this.batcher.batchInput(input)) this.sendRaw(packet)
         if (this.batchSendTimeout == null) this.batchSendTimeout = globalObject().setTimeout(this.boundSendBatchedInputs, 1)
     }
     sendRaw(packet: ControlPacket): void {
+        if (this.closed) return
         this.transport.sendControl(packet, this.config)
     }
     onRawPacket(packetBuffer: Uint8Array): void {
@@ -475,6 +486,7 @@ class WebTransportControlStream implements IControlStream {
     private boundSendBatchedInputs = this.sendBatchedInputs.bind(this)
     private sendBatchedInputs(): void {
         this.batchSendTimeout = null
+        if (this.closed) return
         for (const packet of this.batcher.removeBatchedInputs()) this.sendRaw(packet)
     }
 }

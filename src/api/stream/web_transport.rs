@@ -178,24 +178,35 @@ impl AutoCertificate {
             let certificate = certificate.clone();
             async move {
                 loop {
-                    let delay = certificate
+                    let Ok(delay) = certificate
                         .current
                         .read()
                         .map(|current| current.renew_at.saturating_duration_since(Instant::now()))
-                        .unwrap_or(AUTO_CERTIFICATE_RETRY);
+                    else {
+                        error!("web transport certificate lock poisoned, stopping rotation");
+                        break;
+                    };
                     tokio::time::sleep(delay).await;
                     match Self::generate(&certificate.sans) {
                         Ok(next) => {
-                            if let Ok(mut current) = certificate.current.write() {
-                                *current = next;
-                            }
+                            let Ok(mut current) = certificate.current.write() else {
+                                error!(
+                                    "web transport certificate lock poisoned, stopping rotation"
+                                );
+                                break;
+                            };
+                            *current = next;
                             info!("[Server]: Rotated WebTransport certificate");
                         }
                         Err(err) => {
                             error!(error = %err, "web transport certificate rotation failed");
-                            if let Ok(mut current) = certificate.current.write() {
-                                current.renew_at = Instant::now() + AUTO_CERTIFICATE_RETRY;
-                            }
+                            let Ok(mut current) = certificate.current.write() else {
+                                error!(
+                                    "web transport certificate lock poisoned, stopping rotation"
+                                );
+                                break;
+                            };
+                            current.renew_at = Instant::now() + AUTO_CERTIFICATE_RETRY;
                         }
                     }
                 }
@@ -538,12 +549,18 @@ async fn handle_session(
                         continue;
                     }
                     MoonlightStreamEvent::Control(ControlStreamEvent::Packet(packet)) => {
-                        let mut buffer = vec![0; ControlPacket::MAX_SIZE + 1];
-                        buffer[0] = WebSocketChannel::CONTROL;
-                        #[allow(clippy::unwrap_used)]
-                        let len = packet.serialize(&control_config, buffer[1..].as_mut_array().unwrap()).unwrap();
-                        buffer.truncate(1 + len);
-                        Outgoing::Binary(buffer.into())
+                        let mut payload = [0; ControlPacket::MAX_SIZE];
+                        let len = match packet.serialize(&control_config, &mut payload) {
+                            Ok(len) => len,
+                            Err(err) => {
+                                warn!(error = %err, "failed to serialize web transport control packet");
+                                continue;
+                            }
+                        };
+                        let mut buffer = BytesMut::with_capacity(1 + len);
+                        buffer.extend_from_slice(&[WebSocketChannel::CONTROL]);
+                        buffer.extend_from_slice(&payload[..len]);
+                        Outgoing::Binary(buffer.freeze())
                     }
                     _ => continue,
                 };
@@ -601,6 +618,7 @@ async fn handle_session(
         }
     }
     let _ = stream.disconnect();
+    connection.close(VarInt::from_u32(0), b"");
     Ok(())
 }
 
