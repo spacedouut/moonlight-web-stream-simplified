@@ -1,6 +1,8 @@
 use crate::{cli::ConfigCommand, config::Config};
 use rustls::{
     ServerConfig,
+    crypto::CryptoProvider,
+    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use std::{
@@ -294,9 +296,14 @@ async fn start(config: Config) -> Result<(), anyhow::Error> {
         let private_key = PrivateKeyDer::from_pem_file(&certificate.private_key_pem)?;
 
         Some(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certificate_chain, private_key)?,
+            ServerConfig::builder_with_provider(
+                CryptoProvider::get_default()
+                    .expect("no crypto provider installed")
+                    .clone(),
+            )
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(certificate_chain, private_key)?,
         )
     } else {
         None
