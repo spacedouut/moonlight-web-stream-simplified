@@ -24,6 +24,7 @@ export class VideoMediaStreamTrackProcessorPipe implements TrackVideoRenderer {
     private newProcessor: boolean = false
     private trackProcessor: MediaStreamTrackProcessor | null = null
     private reader: ReadableStreamDefaultReader<VideoFrame> | null = null
+    private wakeTrackWaiter: (() => void) | null = null
 
     private base: FrameVideoRenderer
 
@@ -37,6 +38,19 @@ export class VideoMediaStreamTrackProcessorPipe implements TrackVideoRenderer {
     setTrack(track: MediaStreamTrack): void {
         this.trackProcessor = new MediaStreamTrackProcessor({ track })
         this.newProcessor = true
+        this.notifyTrackWaiter()
+    }
+
+    private notifyTrackWaiter() {
+        const wake = this.wakeTrackWaiter
+        this.wakeTrackWaiter = null
+        wake?.()
+    }
+
+    private waitForTrack(): Promise<void> {
+        return new Promise(resolve => {
+            this.wakeTrackWaiter = resolve
+        })
     }
 
     private async readTrack() {
@@ -45,15 +59,16 @@ export class VideoMediaStreamTrackProcessorPipe implements TrackVideoRenderer {
                 this.newProcessor = false
 
                 this.releaseReader()
-                if (this.trackProcessor?.readable.locked) {
+                if (!this.trackProcessor) {
+                    await this.waitForTrack()
+                    continue
+                }
+                if (this.trackProcessor.readable.locked) {
                     // Shouldn't happen
                     throw "Canvas video track processor is locked"
                 }
 
-                const newReader = this.trackProcessor?.readable.getReader()
-                if (newReader) {
-                    this.reader = newReader
-                }
+                this.reader = this.trackProcessor.readable.getReader()
                 continue
             }
 
@@ -67,6 +82,10 @@ export class VideoMediaStreamTrackProcessorPipe implements TrackVideoRenderer {
             }
             if (result.done) {
                 if (this.running) console.error("Track Processor is done!")
+                return
+            }
+            if (!this.running) {
+                result.value.close()
                 return
             }
 
@@ -93,6 +112,7 @@ export class VideoMediaStreamTrackProcessorPipe implements TrackVideoRenderer {
     }
     cleanup() {
         this.running = false
+        this.notifyTrackWaiter()
         this.releaseReader()
         if (this.trackProcessor && !this.trackProcessor.readable.locked) {
             this.trackProcessor.readable.cancel().catch(e => console.error(e))

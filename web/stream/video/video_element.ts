@@ -231,7 +231,14 @@ export class UrlVideoElementRenderer implements UrlVideoRenderer, VideoRenderer 
     async setup(setup: VideoRendererSetup) {
         this.size = [setup.width, setup.height]
     }
-    cleanup(): void { }
+    cleanup(): void {
+        if (this.videoFrameCallback != null) {
+            this.videoElement.cancelVideoFrameCallback(this.videoFrameCallback)
+            this.videoFrameCallback = null
+        }
+        this.videoElement.removeAttribute("src")
+        this.videoElement.load()
+    }
 
     setUrl(src: string): void {
         this.videoElement.src = src

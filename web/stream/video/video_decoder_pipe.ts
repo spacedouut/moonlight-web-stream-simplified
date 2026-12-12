@@ -325,10 +325,12 @@ export class VideoDecoderPipe implements DataVideoRenderer {
     }
 
     cleanup() {
-        this.decoder.close()
+        if (this.decoder.state != "closed") {
+            this.decoder.close()
+        }
 
         if ("cleanup" in this.base && typeof this.base.cleanup == "function") {
-            return this.base.cleanup(arguments)
+            return this.base.cleanup(...arguments)
         }
     }
 
