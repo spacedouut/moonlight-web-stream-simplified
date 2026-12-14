@@ -39,6 +39,7 @@ use moonlight_common::stream::{
 };
 use rustls::{
     ServerConfig,
+    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
     server::ResolvesServerCert,
     sign::CertifiedKey,
@@ -248,9 +249,15 @@ impl AutoCertificate {
 
     /// TLS config that always serves the latest rotated certificate.
     pub fn tls_config(self: &Arc<Self>) -> ServerConfig {
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(AutoCertificateResolver(self.clone())))
+        ServerConfig::builder_with_provider(
+            CryptoProvider::get_default()
+                .expect("no crypto provider installed")
+                .clone(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("failed to configure TLS protocol versions")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(AutoCertificateResolver(self.clone())))
     }
 }
 

@@ -2,7 +2,6 @@ use crate::{cli::ConfigCommand, config::Config};
 use rustls::{
     ServerConfig,
     crypto::CryptoProvider,
-    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use std::{
