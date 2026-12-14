@@ -311,9 +311,8 @@ impl FrameReader {
     ) -> Result<Option<Bytes>, AppError> {
         loop {
             if self.buf.len() >= 4 {
-                let len =
-                    u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
-                        as usize;
+                let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
+                    as usize;
                 if len > MAX_FRAME {
                     warn!(length = len, "web transport frame exceeds maximum size");
                     return Err(AppError::StreamClosed);
