@@ -1,4 +1,4 @@
-import { currentTelemetry, parseVideoFrameHeader } from "../telemetry"
+import { currentTelemetry, VIDEO_FRAME_HEADER_LENGTH } from "../telemetry"
 import { Api, apiWebTransportConfig } from "../../api"
 import { ApiErrorBody, RelayStats, WebSocketChannel, WebSocketClientboundMessage, WebSocketServerboundMessage, WebTransportConfigResponse } from "../../api_bindings"
 import { ClientInputEvent, ControlPacket, ControlPacketConfig, controlPacketDeserialize, controlPacketSerialize, InputBatcher, PacketDirection } from "../../uniffi/moonlight_common_bindings"
@@ -32,7 +32,7 @@ export class WebTransportTransport implements Transport {
     private wasConnected = false
     private closedDispatched = false
     private onOpen: Promise<void>
-    private writeChain: Promise<void> = Promise.resolve()
+    private pendingWrites: Uint8Array[] = []
     private internalOnConnect: () => void = () => { }
     private onConnected = new Promise<void>(resolve => this.internalOnConnect = resolve)
     private connectData: TransportConnectData | null = null
@@ -66,9 +66,12 @@ export class WebTransportTransport implements Transport {
         if (config.ticket) {
             url += `?ticket=${encodeURIComponent(config.ticket)}`
         }
-        const options = config.certificate_hash ? {
-            serverCertificateHashes: [{ algorithm: "sha-256" as const, value: hexToArrayBuffer(config.certificate_hash) }]
-        } : undefined
+        const options: WebTransportOptions = {
+            congestionControl: "low-latency",
+            ...(config.certificate_hash ? {
+                serverCertificateHashes: [{ algorithm: "sha-256" as const, value: hexToArrayBuffer(config.certificate_hash) }]
+            } : {}),
+        }
         this.transport = new WebTransport(url, options)
         this.controlStream = new WebTransportControlStream(this, generateControlPacketConfig())
         this.onOpen = this.initialize()
@@ -79,7 +82,14 @@ export class WebTransportTransport implements Transport {
         try {
             await this.transport.ready
             this.messageStream = await this.transport.createBidirectionalStream()
-            this.messageWriter = this.messageStream.writable.getWriter()
+            const writer = this.messageStream.writable.getWriter()
+            this.messageWriter = writer
+            if (this.pendingWrites.length > 0) {
+                for (const frame of this.pendingWrites) {
+                    void writer.write(frame).catch(() => { })
+                }
+                this.pendingWrites.length = 0
+            }
             this.pingWriter = this.transport.datagrams.writable.getWriter()
             void this.readMessages(this.messageStream.readable)
             void this.readUnidirectionalStreams()
@@ -93,14 +103,19 @@ export class WebTransportTransport implements Transport {
     private enqueueFrame(kind: number, bytes: Uint8Array, channel?: number): void {
         const payloadOffset = channel == null ? 5 : 6
         const frame = new Uint8Array(payloadOffset + bytes.length)
-        new DataView(frame.buffer).setUint32(0, frame.length - 4)
+        const payloadLength = frame.length - 4
+        frame[0] = (payloadLength >>> 24) & 0xff
+        frame[1] = (payloadLength >>> 16) & 0xff
+        frame[2] = (payloadLength >>> 8) & 0xff
+        frame[3] = payloadLength & 0xff
         frame[4] = kind
         if (channel != null) frame[5] = channel
         frame.set(bytes, payloadOffset)
-        this.writeChain = this.writeChain
-            .then(() => this.onOpen)
-            .then(() => this.messageWriter?.write(frame))
-            .catch(() => { })
+        if (this.messageWriter) {
+            void this.messageWriter.write(frame).catch(() => { })
+        } else if (!this.closedDispatched) {
+            this.pendingWrites.push(frame)
+        }
     }
 
     private writeMessage(message: WebSocketServerboundMessage | WebSocketClientboundMessage): void {
@@ -218,7 +233,7 @@ export class WebTransportTransport implements Transport {
 
     private async readMedia(reader: ReadableStreamDefaultReader<Uint8Array>, skipVideo: boolean): Promise<Uint8Array<ArrayBuffer> | null> {
         let first: Uint8Array | null = null
-        const rest: Uint8Array[] = []
+        let rest: Uint8Array[] | null = null
         let length = 0
         while (true) {
             const result = await reader.read()
@@ -231,12 +246,12 @@ export class WebTransportTransport implements Transport {
                 }
                 first = result.value
             } else {
-                rest.push(result.value)
+                (rest ??= []).push(result.value)
             }
             length += result.value.length
         }
         if (!first) return null
-        if (!rest.length) return arrayBufferView(first)
+        if (!rest) return arrayBufferView(first)
         const total = new Uint8Array(length)
         total.set(first)
         let offset = first.length
@@ -251,13 +266,13 @@ export class WebTransportTransport implements Transport {
     // backlog. Deltas still have to reach the decoder in frame-index order.
     private dispatchVideo(data: Uint8Array<ArrayBuffer>): void {
         if (this.videoGate.isPaused) return
-        const frame = parseVideoFrameHeader(data.subarray(1))
-        if (!frame) return
-        const index = frame.frameIndex
+        if (data.length < 1 + VIDEO_FRAME_HEADER_LENGTH) return
+        const keyframe = data[1] != 0
+        const index = ((data[6] << 24) | (data[7] << 16) | (data[8] << 8) | data[9]) >>> 0
         const distance = this.lastVideoFrame == null ? 1 : (index - this.lastVideoFrame) >>> 0
         if (distance == 0 || distance >= 0x80000000) return
 
-        if (frame.keyframe) {
+        if (keyframe) {
             for (const queued of this.pendingVideo.keys()) {
                 const ahead = (queued - index) >>> 0
                 if (ahead == 0 || ahead >= 0x80000000) this.pendingVideo.delete(queued)
@@ -448,6 +463,7 @@ export class WebTransportTransport implements Transport {
     }
 
     async close(): Promise<void> {
+        this.pendingWrites.length = 0
         this.controlStream.close()
         this.transport.close()
         if (!this.closedDispatched) {
