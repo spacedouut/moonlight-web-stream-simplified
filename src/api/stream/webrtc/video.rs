@@ -257,9 +257,13 @@ impl VideoChannel {
                                 };
 
                                 let nalu = frame_slice(&frame_bytes, raw_frame, data);
-                                payloader
-                                    .payload_nalu_into(&nalu, RTP_OUTBOUND_MTU - 12, &mut payloads)
-                                    .expect("failed to payload frame");
+                                if let Err(err) = payloader.payload_nalu_into(
+                                    &nalu,
+                                    RTP_OUTBOUND_MTU - 12,
+                                    &mut payloads,
+                                ) {
+                                    warn!(error = %err, "failed to payload video nalu, skipping");
+                                }
                             }
                         }
                         VideoFormat::Av1Main8
@@ -281,11 +285,12 @@ impl VideoChannel {
                                 full_frame.freeze()
                             };
 
-                            let nal_payloads = payloader
-                                .payload_frame(&full_frame, RTP_OUTBOUND_MTU)
-                                .expect("failed to payload frame");
-
-                            payloads.extend(nal_payloads);
+                            match payloader.payload_frame(&full_frame, RTP_OUTBOUND_MTU) {
+                                Ok(nal_payloads) => payloads.extend(nal_payloads),
+                                Err(err) => {
+                                    warn!(error = %err, "failed to payload av1 frame, skipping");
+                                }
+                            }
                         }
                     }
 

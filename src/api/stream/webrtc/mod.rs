@@ -554,12 +554,20 @@ pub async fn webrtc_post(
     let video_answer_payload_type = video_channel.h264_answer_payload_type();
 
     // Complete negotiation
-    let answer = peer.create_answer(None).await?;
+    let answer = match peer.create_answer(None).await {
+        Ok(answer) => answer,
+        Err(err) => {
+            let _ = moonlight_stream.disconnect();
+            let _ = peer.close().await;
+            return Err(err.into());
+        }
+    };
 
     if let Err(err) = peer.set_local_description(answer.clone()).await {
         error!(error = %err, description = %answer, "failed to set local description");
 
-        peer.close().await?;
+        let _ = moonlight_stream.disconnect();
+        let _ = peer.close().await;
         return Err(err.into());
     }
 
@@ -643,8 +651,10 @@ pub async fn webrtc_post(
         match Stream::new(&app, user, event_sender, handler.ice_gathering.subscribe()).await {
             Ok(value) => value,
             Err(err) => {
-                // TODO: cleanup the stream
-
+                handler
+                    .on_connection_state_change(RTCPeerConnectionState::Closed)
+                    .await;
+                let _ = peer.close().await;
                 return Err(err);
             }
         };

@@ -34,7 +34,7 @@ impl ControlChannel {
     pub async fn new(peer: &dyn PeerConnection) -> Result<Self, AppError> {
         let channel = peer.create_data_channel("moonlight.control", None).await?;
         let (on_receive_sender, on_receive) = mpsc::channel(256);
-        let (on_send, mut on_send_receiver) = mpsc::channel(32);
+        let (on_send, mut on_send_receiver) = mpsc::channel(256);
         let (state_tx, state) = watch::channel(RTCDataChannelState::Connecting);
 
         spawn({
@@ -147,7 +147,14 @@ impl ControlChannel {
         let mut bytes = BytesMut::with_capacity(buffer.len());
         bytes.extend_from_slice(buffer);
 
-        self.on_send.try_send(bytes).is_ok()
+        match self.on_send.try_send(bytes) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!("dropping host control packet because the webrtc send queue is full");
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -182,5 +189,48 @@ impl ControlChannel {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_queue_full_does_not_close_channel() {
+        let (_state_tx, state) = watch::channel(RTCDataChannelState::Connecting);
+        let (on_receive_sender, on_receive) = mpsc::channel(1);
+        let (on_send, _on_send_receiver) = mpsc::channel(1);
+        let mut control = ControlChannel {
+            state,
+            closed: false,
+            on_receive,
+            on_receive_sender,
+            on_send,
+            config: create_control_packet_config(),
+        };
+
+        assert!(control.send(ControlPacket::RequestIdr));
+        // Queue is now full, but the receiver is still alive so send() must not
+        // signal stream closure.
+        assert!(control.send(ControlPacket::RequestIdr));
+    }
+
+    #[test]
+    fn send_returns_false_when_receiver_closed() {
+        let (_state_tx, state) = watch::channel(RTCDataChannelState::Closed);
+        let (on_receive_sender, on_receive) = mpsc::channel(1);
+        let (on_send, on_send_receiver) = mpsc::channel(1);
+        drop(on_send_receiver);
+        let mut control = ControlChannel {
+            state,
+            closed: false,
+            on_receive,
+            on_receive_sender,
+            on_send,
+            config: create_control_packet_config(),
+        };
+
+        assert!(!control.send(ControlPacket::RequestIdr));
     }
 }
