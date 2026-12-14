@@ -7,9 +7,10 @@
 
 use std::time::{Duration, Instant};
 
-use moonlight_common::stream::proto::video::frame::VideoFrameMetadata;
+use bytes::Bytes;
+use moonlight_common::stream::proto::video::frame::{OwnedVideoFrame, VideoFrameMetadata};
 
-use crate::api::bindings::RelayStats;
+use crate::api::bindings::{RelayStats, WebSocketChannel};
 
 pub const VIDEO_HEADER_LEN: usize = 19;
 
@@ -24,6 +25,24 @@ impl RelayClock {
     pub fn now_us(&self) -> u64 {
         self.0.elapsed().as_micros() as u64
     }
+}
+
+pub(super) struct VideoFrameOwner(pub OwnedVideoFrame);
+
+impl AsRef<[u8]> for VideoFrameOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.0.raw()
+    }
+}
+
+pub(super) fn video_frame_chunks(frame: OwnedVideoFrame, clock: RelayClock) -> [Bytes; 2] {
+    let mut header = [0; 1 + VIDEO_HEADER_LEN];
+    header[0] = WebSocketChannel::VIDEO;
+    write_video_header(&mut header[1..], &frame.metadata(), clock.now_us());
+    [
+        Bytes::copy_from_slice(&header),
+        Bytes::from_owner(VideoFrameOwner(frame)),
+    ]
 }
 
 /// Writes the video header into `out[..VIDEO_HEADER_LEN]`.

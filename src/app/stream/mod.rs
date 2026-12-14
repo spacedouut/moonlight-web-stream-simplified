@@ -1,6 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
-use tokio::{spawn, sync::mpsc::Sender, time::sleep};
+use serde::Serialize;
+use tokio::{
+    spawn,
+    sync::{mpsc::Sender, watch},
+    time::{sleep, timeout},
+};
 use tracing::{debug, warn};
 
 use crate::app::{App, AppError, auth::AuthUser};
@@ -8,6 +13,19 @@ use crate::app::{App, AppError, auth::AuthUser};
 pub enum ExternalStreamEvent {
     WebRTCAddIceCandidate { ice_sdp_frag: String },
     Stop,
+}
+
+#[derive(Default)]
+pub(crate) struct IceGathering {
+    pub candidates: Vec<String>,
+    pub complete: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct IceCandidateBatch {
+    pub candidates: Vec<String>,
+    pub next: usize,
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,6 +41,7 @@ impl Stream {
         app: &App,
         owner: AuthUser,
         event_sender: Sender<ExternalStreamEvent>,
+        ice_gathering: watch::Receiver<IceGathering>,
     ) -> Result<Self, AppError> {
         app.insert_stream(|id| {
             let app_ref = app.new_ref();
@@ -47,7 +66,7 @@ impl Stream {
                     }
                 }
             });
-            Self { inner: Arc::new(StreamInner { id, owner, event_sender }) }
+            Self { inner: Arc::new(StreamInner { id, owner, event_sender, ice_gathering }) }
         }).await
     }
 
@@ -57,6 +76,21 @@ impl Stream {
 
     pub fn owner(&self) -> &AuthUser {
         &self.inner.owner
+    }
+
+    pub(crate) async fn ice_candidates(&self, offset: usize) -> IceCandidateBatch {
+        let mut gathering = self.inner.ice_gathering.clone();
+        let _ = timeout(
+            Duration::from_secs(2),
+            gathering.wait_for(|state| state.complete || state.candidates.len() > offset),
+        )
+        .await;
+        let state = gathering.borrow();
+        IceCandidateBatch {
+            candidates: state.candidates.get(offset..).unwrap_or_default().to_vec(),
+            next: state.candidates.len(),
+            complete: state.complete,
+        }
     }
 
     pub async fn send_event(&self, event: ExternalStreamEvent) -> Result<(), AppError> {
@@ -77,4 +111,5 @@ pub(crate) struct StreamInner {
     pub(crate) id: StreamId,
     pub(crate) owner: AuthUser,
     pub(crate) event_sender: Sender<ExternalStreamEvent>,
+    ice_gathering: watch::Receiver<IceGathering>,
 }

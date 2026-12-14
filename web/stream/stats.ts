@@ -11,8 +11,7 @@ const STATS_LEVELS: StatsLevel[] = ["minimal", "medium", "max"]
 
 const MINIMAL_TRANSPORT_KEYS = ["resolution", "codec", "currentFps", "relayToClientRttMs"]
 
-const BACKGROUND_UPDATE_INTERVAL_MS = 1000
-const OVERLAY_UPDATE_INTERVAL_MS = 100
+const STATS_UPDATE_INTERVAL_MS = 1000
 const HISTORY_SAMPLE_INTERVAL_MS = 1000
 const HISTORY_MAX_SAMPLES = 900
 
@@ -88,7 +87,7 @@ export class StreamStats {
     private level: StatsLevel = "off"
     private transport: Transport | null = null
     private updateIntervalId: number | null = null
-    private updateIntervalMs: number | null = null
+    private latestTransportStats: Record<string, StatValue> = {}
     private updatingTransport: Transport | null = null
     private stopped = false
 
@@ -124,6 +123,7 @@ export class StreamStats {
         this.transport = transport
         // Old per-transport counters would show up as new values otherwise.
         this.statsData.transport = {}
+        this.latestTransportStats = {}
 
         this.checkEnabled()
     }
@@ -132,8 +132,6 @@ export class StreamStats {
     }
     setLevel(level: StatsLevel) {
         this.level = level
-
-        this.checkEnabled()
     }
     isEnabled(): boolean {
         return this.level != "off"
@@ -143,23 +141,13 @@ export class StreamStats {
         this.setLevel(index < STATS_LEVELS.length - 1 ? STATS_LEVELS[index + 1] : "off")
     }
 
-    // Stats are always sampled in the background so the debug report has a history,
-    // the overlay only raises the sampling rate.
+    getTransportStats(): Readonly<Record<string, StatValue>> {
+        return this.latestTransportStats
+    }
+
     private checkEnabled() {
-        if (this.stopped) {
-            return
-        }
-
-        const intervalMs = this.isEnabled() ? OVERLAY_UPDATE_INTERVAL_MS : BACKGROUND_UPDATE_INTERVAL_MS
-        if (this.updateIntervalId != null && this.updateIntervalMs == intervalMs) {
-            return
-        }
-
-        if (this.updateIntervalId != null) {
-            globalObject().clearInterval(this.updateIntervalId)
-        }
-        this.updateIntervalId = globalObject().setInterval(this.updateLocalStats.bind(this), intervalMs)
-        this.updateIntervalMs = intervalMs
+        if (this.stopped || this.updateIntervalId != null) return
+        this.updateIntervalId = globalObject().setInterval(this.updateLocalStats.bind(this), STATS_UPDATE_INTERVAL_MS)
     }
 
     stop() {
@@ -167,7 +155,6 @@ export class StreamStats {
         if (this.updateIntervalId != null) {
             globalObject().clearInterval(this.updateIntervalId)
             this.updateIntervalId = null
-            this.updateIntervalMs = null
         }
     }
 
@@ -236,6 +223,7 @@ export class StreamStats {
             if (this.transport != transport) {
                 return
             }
+            this.latestTransportStats = stats
             for (const key in stats) {
                 const value = stats[key]
 

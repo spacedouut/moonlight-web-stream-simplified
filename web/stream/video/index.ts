@@ -164,5 +164,5 @@ export interface DataVideoRenderer extends Pipe {
     // static readonly type = "videodata"
 
     /// Data like https://github.com/moonlight-stream/moonlight-common-c/blob/b126e481a195fdc7152d211def17190e3434bcce/src/Limelight.h#L298
-    submitDecodeUnit(unit: VideoDecodeUnit): void
+    submitDecodeUnit(unit: VideoDecodeUnit, ownsBuffer?: boolean): void
 }

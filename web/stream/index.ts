@@ -249,10 +249,8 @@ export class Stream implements Component {
         this.telemetry.event("transport", { name: this.transport.implementationName })
     }
 
-    private async createTransportOptions(): Promise<TransportOptions | null> {
+    private async createTransportOptions(useMediaTrack = false): Promise<TransportOptions | null> {
         const codecHint = getVideoCodecHint(this.settings)
-
-        const dataCodecs = await this.queryVideoCodecs("data")
 
         if (!hasAnyCodec(codecHint)) {
             this.debugLog("Your browser can't play the selected video format. Set Video Codec to H264 in the settings.", { type: "fatalDescription" })
@@ -268,7 +266,7 @@ export class Stream implements Component {
             bitrate: this.settings.bitrate,
             hdr: this.settings.hdr,
             localAudioPlayMode: this.settings.playAudioLocal,
-            supportedCodecs: dataCodecs,
+            supportedCodecs: useMediaTrack ? codecHint : await this.queryVideoCodecs("data"),
             preferredCodecs: codecHint,
         }
     }
@@ -281,7 +279,7 @@ export class Stream implements Component {
         try {
             [config, options] = await Promise.all([
                 apiWebRTCConfiguration(this.api),
-                this.createTransportOptions(),
+                this.createTransportOptions(true),
             ])
         } catch (error) {
             this.debugLog(`WebRTC setup failed: ${describeError(error)}`, { type: "ifErrorDescription" })
@@ -518,17 +516,9 @@ export class Stream implements Component {
 
         this.connectionWarningIntervalId = globalObject().setInterval(this.checkConnectionQuality.bind(this), 2000)
     }
-    private async checkConnectionQuality() {
-        if (this.isStopped || !this.transport) {
-            return
-        }
-
-        let stats: Record<string, string | number>
-        try {
-            stats = await this.transport.getStats()
-        } catch (e) {
-            return
-        }
+    private checkConnectionQuality() {
+        if (this.isStopped || !this.transport) return
+        const stats = this.stats.getTransportStats()
 
         const packetsLost = typeof stats.packetsLost == "number" ? stats.packetsLost : null
         const packetsReceived = typeof stats.packetsReceived == "number" ? stats.packetsReceived : null

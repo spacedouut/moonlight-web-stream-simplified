@@ -73,7 +73,9 @@ export default {
         extensions: [".ts", ".js"]
     },
     output: {
-        filename: "[name].js",
+        filename: "[name].[contenthash].js",
+        assetModuleFilename: "[name].[contenthash][ext]",
+        chunkFilename: "[name].[contenthash].js",
         path: path.resolve(__dirname, "dist"),
         clean: true
     },

@@ -3,7 +3,6 @@ use actix_web::{
     http::header,
     web::{Data, Query},
 };
-use sha2::{Digest, Sha256};
 
 use crate::{
     api::bindings::{self, GetAppImageQuery, GetAppsQuery, GetAppsResponse},
@@ -42,19 +41,23 @@ async fn get_app_image(
         .await?
         .app_image(AppId(query.app_id), query.force_refresh)
         .await?;
-    let mut hasher = Sha256::new();
-    hasher.update(&image);
-    let etag = format!("\"{:x}\"", hasher.finalize());
-    if let Some(value) = req.headers().get(header::IF_NONE_MATCH)
-        && value.to_str().ok() == Some(&etag)
-        && !query.force_refresh
-    {
-        return Ok(HttpResponse::NotModified()
-            .insert_header((header::ETAG, etag))
-            .finish());
+    let not_modified = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        == Some(image.etag.as_str())
+        && !query.force_refresh;
+    let mut response = if not_modified {
+        HttpResponse::NotModified()
+    } else {
+        HttpResponse::Ok()
+    };
+    response
+        .insert_header((header::ETAG, image.etag))
+        .insert_header((header::CACHE_CONTROL, "private, no-cache, must-revalidate"));
+    if not_modified {
+        Ok(response.finish())
+    } else {
+        Ok(response.body(image.bytes))
     }
-    Ok(HttpResponse::Ok()
-        .insert_header((header::ETAG, etag))
-        .insert_header((header::CACHE_CONTROL, "private, no-cache, must-revalidate"))
-        .body(image))
 }

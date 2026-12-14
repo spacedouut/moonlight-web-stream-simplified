@@ -1,4 +1,4 @@
-import { currentTelemetry } from "../telemetry"
+import { currentTelemetry, parseVideoFrameHeader } from "../telemetry"
 import { Api, apiWebTransportConfig } from "../../api"
 import { ApiErrorBody, RelayStats, WebSocketChannel, WebSocketClientboundMessage, WebSocketServerboundMessage, WebTransportConfigResponse } from "../../api_bindings"
 import { ClientInputEvent, ControlPacket, ControlPacketConfig, controlPacketDeserialize, controlPacketSerialize, InputBatcher, PacketDirection } from "../../uniffi/moonlight_common_bindings"
@@ -15,6 +15,12 @@ const PING_DATAGRAM_LENGTH = 5
 // Pongs append the relay clock (u64 microseconds).
 const PONG_DATAGRAM_LENGTH = PING_DATAGRAM_LENGTH + 8
 const PING_TIMEOUT_MS = 1000
+const MAX_MESSAGE_BYTES = 1 << 20
+const MAX_MEDIA_READERS = 64
+const MEDIA_READ_TIMEOUT_MS = 2000
+const VIDEO_REORDER_WAIT_MS = 120
+const decoder = new TextDecoder()
+const encoder = new TextEncoder()
 
 export class WebTransportTransport implements Transport {
     readonly implementationName = "web_transport"
@@ -37,6 +43,10 @@ export class WebTransportTransport implements Transport {
     private nextPingId = 0
     private pendingPings = new Map<number, number>()
     private relayToClientRttMs: number | null = null
+    private lastVideoFrame: number | null = null
+    private pendingVideo = new Map<number, Uint8Array<ArrayBuffer>>()
+    private videoGapSince: number | null = null
+    private lastKeyframeRequest: number | null = null
 
     controlStream: WebTransportControlStream
     onconnect: ((connectData: TransportConnectData) => void) | null = null
@@ -80,11 +90,13 @@ export class WebTransportTransport implements Transport {
         }
     }
 
-    private enqueueFrame(kind: number, bytes: Uint8Array): void {
-        const frame = new Uint8Array(5 + bytes.length)
-        new DataView(frame.buffer).setUint32(0, bytes.length + 1)
+    private enqueueFrame(kind: number, bytes: Uint8Array, channel?: number): void {
+        const payloadOffset = channel == null ? 5 : 6
+        const frame = new Uint8Array(payloadOffset + bytes.length)
+        new DataView(frame.buffer).setUint32(0, frame.length - 4)
         frame[4] = kind
-        frame.set(bytes, 5)
+        if (channel != null) frame[5] = channel
+        frame.set(bytes, payloadOffset)
         this.writeChain = this.writeChain
             .then(() => this.onOpen)
             .then(() => this.messageWriter?.write(frame))
@@ -92,121 +104,196 @@ export class WebTransportTransport implements Transport {
     }
 
     private writeMessage(message: WebSocketServerboundMessage | WebSocketClientboundMessage): void {
-        this.enqueueFrame(0, new TextEncoder().encode(JSON.stringify(message)))
+        this.enqueueFrame(0, encoder.encode(JSON.stringify(message)))
     }
 
     private async readMessages(readable: ReadableStream<Uint8Array>): Promise<void> {
+        const reader = readable.getReader()
+        const header = new Uint8Array(4)
+        const lengthView = new DataView(header.buffer)
+        let headerBytes = 0
+        let frame: Uint8Array<ArrayBuffer> | null = null
+        let frameBytes = 0
         try {
-            const reader = readable.getReader()
-            let buffered = new Uint8Array()
             while (true) {
                 const result = await reader.read()
                 if (result.done) return
-                const merged = new Uint8Array(buffered.length + result.value.length)
-                merged.set(buffered)
-                merged.set(result.value, buffered.length)
-                buffered = merged
-                while (buffered.length >= 4) {
-                    const length = new DataView(buffered.buffer, buffered.byteOffset).getUint32(0)
-                    if (buffered.length < length + 4) break
-                    if (length < 1) throw new Error("empty WebTransport frame")
-                    const kind = buffered[4]
-                    const payload = buffered.subarray(5, length + 4)
-                    buffered = buffered.slice(length + 4)
-                    if (kind == 0) {
-                        this.onMessage(JSON.parse(new TextDecoder().decode(payload)) as WebSocketClientboundMessage)
-                    } else if (kind == 1) {
-                        this.onBinary(copyBytes(payload))
-                    } else {
-                        this.logger?.debug(`received unknown WebTransport frame kind ${kind}`)
+                const chunk = arrayBufferView(result.value)
+                let offset = 0
+                while (offset < chunk.length) {
+                    if (headerBytes < header.length) {
+                        const count = Math.min(header.length - headerBytes, chunk.length - offset)
+                        header.set(chunk.subarray(offset, offset + count), headerBytes)
+                        headerBytes += count
+                        offset += count
+                        if (headerBytes < header.length) break
+                    }
+                    const length = lengthView.getUint32(0)
+                    if (length < 1 || length > MAX_MESSAGE_BYTES) throw new Error("Invalid WebTransport frame length")
+                    if (!frame && chunk.length - offset >= length) {
+                        this.dispatchMessageFrame(chunk.subarray(offset, offset + length))
+                        offset += length
+                        headerBytes = 0
+                        continue
+                    }
+                    frame ??= new Uint8Array(length)
+                    const count = Math.min(length - frameBytes, chunk.length - offset)
+                    frame.set(chunk.subarray(offset, offset + count), frameBytes)
+                    frameBytes += count
+                    offset += count
+                    if (frameBytes == length) {
+                        this.dispatchMessageFrame(frame)
+                        frame = null
+                        frameBytes = 0
+                        headerBytes = 0
                     }
                 }
             }
         } catch {
             await this.close()
+        } finally {
+            reader.releaseLock()
+        }
+    }
+
+    private dispatchMessageFrame(frame: Uint8Array<ArrayBuffer>): void {
+        const kind = frame[0]
+        if (kind == 0) {
+            this.onMessage(JSON.parse(decoder.decode(frame.subarray(1))) as WebSocketClientboundMessage)
+        } else if (kind == 1) {
+            this.onBinary(frame.subarray(1))
+        } else {
+            this.logger?.debug(`received unknown WebTransport frame kind ${kind}`)
         }
     }
 
     private async readUnidirectionalStreams(): Promise<void> {
-        let stopDispatcher: (() => void) | null = null
+        const streams = this.transport.incomingUnidirectionalStreams.getReader()
+        const readers = new Map<ReadableStreamDefaultReader<Uint8Array>, number>()
+        let accepting = true
+        const timer = globalObject().setInterval(() => {
+            const now = performance.now()
+            for (const [reader, deadline] of readers) {
+                if (now >= deadline) {
+                    readers.delete(reader)
+                    void reader.cancel().catch(() => {})
+                }
+            }
+            if (this.videoGapSince != null && now - this.videoGapSince >= VIDEO_REORDER_WAIT_MS) {
+                this.recoverVideo()
+            }
+        }, 50)
         try {
-            const streams = this.transport.incomingUnidirectionalStreams.getReader()
-            const pending: Promise<Uint8Array<ArrayBuffer> | null>[] = []
-            let accepting = true
-            let wakeDispatcher: (() => void) | null = null
-            const notifyDispatcher = () => {
-                const wake = wakeDispatcher
-                wakeDispatcher = null
-                wake?.()
-            }
-            stopDispatcher = () => {
-                accepting = false
-                notifyDispatcher()
-            }
-            const dispatch = async() => {
-                while (accepting || pending.length > 0) {
-                    if (pending.length == 0) {
-                        await new Promise<void>(resolve => wakeDispatcher = resolve)
-                        continue
-                    }
-                    const bytes = await pending.shift()!
-                    if (bytes) this.onBinary(bytes)
-                }
-            }
-            const dispatchPromise = dispatch()
             while (true) {
-                const streamResult = await streams.read()
-                if (streamResult.done) {
-                    accepting = false
-                    notifyDispatcher()
-                    await dispatchPromise
-                    return
+                const result = await streams.read()
+                if (result.done) return
+                if (readers.size >= MAX_MEDIA_READERS) {
+                    void result.value.cancel().catch(() => {})
+                    continue
                 }
-                while (pending.length >= 64) await pending[0]
-                pending.push(this.readAll(streamResult.value, this.videoGate.isPaused))
-                notifyDispatcher()
+                const reader = result.value.getReader()
+                readers.set(reader, performance.now() + MEDIA_READ_TIMEOUT_MS)
+                const skipVideo = this.videoGate.isPaused
+                void this.readMedia(reader, skipVideo).then(data => {
+                    if (!readers.delete(reader) || !accepting || !data) return
+                    if (data[0] == WebSocketChannel.VIDEO) {
+                        this.dispatchVideo(data)
+                    } else {
+                        this.onBinary(data)
+                    }
+                }).catch(error => this.logger?.debug(`WebTransport media receive failed: ${error}`)).finally(() => {
+                    readers.delete(reader)
+                    reader.releaseLock()
+                })
             }
         } catch {
-            stopDispatcher?.()
             await this.close()
+        } finally {
+            accepting = false
+            globalObject().clearInterval(timer)
+            for (const reader of readers.keys()) void reader.cancel().catch(() => {})
+            streams.releaseLock()
         }
     }
 
-    /** With `skipVideo`, video streams are cancelled after their first chunk (audio may also arrive on unidirectional streams). */
-    private async readAll(readable: ReadableStream<Uint8Array>, skipVideo = false): Promise<Uint8Array<ArrayBuffer> | null> {
-        const reader = readable.getReader()
-        let timeoutId: number | null = null
-        const read = async(): Promise<Uint8Array<ArrayBuffer> | null> => {
-            const chunks: Uint8Array[] = []
-            while (true) {
-                const result = await reader.read()
-                if (result.done) break
-                if (skipVideo && chunks.length == 0 && result.value[0] == WebSocketChannel.VIDEO) {
+    private async readMedia(reader: ReadableStreamDefaultReader<Uint8Array>, skipVideo: boolean): Promise<Uint8Array<ArrayBuffer> | null> {
+        let first: Uint8Array | null = null
+        const rest: Uint8Array[] = []
+        let length = 0
+        while (true) {
+            const result = await reader.read()
+            if (result.done) break
+            if (result.value.length == 0) continue
+            if (!first) {
+                if ((skipVideo || this.videoGate.isPaused) && result.value[0] == WebSocketChannel.VIDEO) {
                     await reader.cancel()
                     return null
                 }
-                chunks.push(result.value)
+                first = result.value
+            } else {
+                rest.push(result.value)
             }
-            const total = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.length, 0))
-            let offset = 0
-            for (const chunk of chunks) {
-                total.set(chunk, offset)
-                offset += chunk.length
+            length += result.value.length
+        }
+        if (!first) return null
+        if (!rest.length) return arrayBufferView(first)
+        const total = new Uint8Array(length)
+        total.set(first)
+        let offset = first.length
+        for (const chunk of rest) {
+            total.set(chunk, offset)
+            offset += chunk.length
+        }
+        return total
+    }
+
+    // QUIC streams finish independently. A keyframe can replace the entire
+    // backlog. Deltas still have to reach the decoder in frame-index order.
+    private dispatchVideo(data: Uint8Array<ArrayBuffer>): void {
+        if (this.videoGate.isPaused) return
+        const frame = parseVideoFrameHeader(data.subarray(1))
+        if (!frame) return
+        const index = frame.frameIndex
+        const distance = this.lastVideoFrame == null ? 1 : (index - this.lastVideoFrame) >>> 0
+        if (distance == 0 || distance >= 0x80000000) return
+
+        if (frame.keyframe) {
+            for (const queued of this.pendingVideo.keys()) {
+                const ahead = (queued - index) >>> 0
+                if (ahead == 0 || ahead >= 0x80000000) this.pendingVideo.delete(queued)
             }
-            return total
+            this.lastKeyframeRequest = null
+        } else if (this.lastKeyframeRequest != null) {
+            if (performance.now() - this.lastKeyframeRequest >= 500) this.recoverVideo()
+            return
+        } else if (this.lastVideoFrame == null || distance != 1) {
+            if (this.pendingVideo.size >= MAX_MEDIA_READERS) {
+                this.recoverVideo()
+                return
+            }
+            this.pendingVideo.set(index, data)
+            this.videoGapSince ??= performance.now()
+            return
         }
-        const timedOut = new Promise<null>(resolve => {
-            timeoutId = globalObject().setTimeout(() => {
-                void reader.cancel().then(() => resolve(null), () => resolve(null))
-            }, 2000)
-        })
-        try {
-            return await Promise.race([read(), timedOut])
-        } catch {
-            return null
-        } finally {
-            if (timeoutId != null) globalObject().clearTimeout(timeoutId)
+
+        this.lastVideoFrame = index
+        this.onBinary(data, true)
+        while (true) {
+            const next: number = (this.lastVideoFrame + 1) >>> 0
+            const queued = this.pendingVideo.get(next)
+            if (!queued) break
+            this.pendingVideo.delete(next)
+            this.lastVideoFrame = next
+            this.onBinary(queued, true)
         }
+        if (!this.pendingVideo.size) this.videoGapSince = null
+    }
+
+    private recoverVideo(): void {
+        this.pendingVideo.clear()
+        this.videoGapSince = null
+        this.lastKeyframeRequest = performance.now()
+        this.controlStream.sendRaw(new ControlPacket.RequestIdr())
     }
 
     private async readDatagrams(): Promise<void> {
@@ -215,7 +302,7 @@ export class WebTransportTransport implements Transport {
             while (true) {
                 const result = await reader.read()
                 if (result.done) return
-                this.onBinary(copyBytes(result.value))
+                this.onBinary(arrayBufferView(result.value))
             }
         } catch {
             this.close()
@@ -248,7 +335,7 @@ export class WebTransportTransport implements Transport {
         }
     }
 
-    private onBinary(data: Uint8Array<ArrayBuffer>): void {
+    private onBinary(data: Uint8Array<ArrayBuffer>, ownsBuffer = false): void {
         if (data.length == 0) return
         const channel = data[0]
         if (channel == WebSocketChannel.CONTROL) this.controlStream.onRawPacket(data.subarray(1))
@@ -258,7 +345,7 @@ export class WebTransportTransport implements Transport {
                 currentTelemetry()?.onFrameGated()
                 return
             }
-            this.videoPipeline?.submitPacket(data.subarray(1))
+            this.videoPipeline?.submitPacket(data.subarray(1), ownsBuffer)
             if (this.videoPipeline && "pollRequestIdr" in this.videoPipeline && typeof this.videoPipeline.pollRequestIdr == "function" && this.videoPipeline.pollRequestIdr()) {
                 this.controlStream.sendRaw(new ControlPacket.RequestIdr())
             }
@@ -286,8 +373,10 @@ export class WebTransportTransport implements Transport {
     setVideoPaused(paused: boolean): void {
         if (paused) {
             this.videoGate.pause()
+            this.pendingVideo.clear()
+            this.videoGapSince = null
         } else if (this.videoGate.resume()) {
-            this.controlStream.sendRaw(new ControlPacket.RequestIdr())
+            this.recoverVideo()
         }
     }
 
@@ -296,6 +385,7 @@ export class WebTransportTransport implements Transport {
     async setVideoPipeline(type: TransportVideoType, pipeline: unknown): Promise<void> {
         if (type != "data") throw `invalid web transport video pipeline type ${type}`
         this.videoPipeline = pipeline as DataPipe
+        if (this.lastVideoFrame != null && !this.videoGate.isPaused) this.recoverVideo()
     }
 
     setAudioPipeline(type: "audiotrack", pipeline: (TrackAudioPlayer & AudioPlayer)): Promise<void>
@@ -354,11 +444,7 @@ export class WebTransportTransport implements Transport {
     sendControl(packet: ControlPacket, config: ControlPacketConfig): void {
         const raw = controlPacketSerialize(config, packet)
         if (!raw) return
-        const packetView = new Uint8Array(raw)
-        const message = new Uint8Array(1 + packetView.length)
-        message[0] = WebSocketChannel.CONTROL
-        message.set(packetView, 1)
-        this.enqueueFrame(1, message)
+        this.enqueueFrame(1, new Uint8Array(raw), WebSocketChannel.CONTROL)
     }
 
     async close(): Promise<void> {
@@ -399,8 +485,6 @@ function hexToArrayBuffer(value: string): ArrayBuffer {
     return bytes.buffer
 }
 
-function copyBytes(value: Uint8Array): Uint8Array<ArrayBuffer> {
-    const bytes = new Uint8Array(value.length)
-    bytes.set(value)
-    return bytes
+function arrayBufferView(value: Uint8Array): Uint8Array<ArrayBuffer> {
+    return value.buffer instanceof ArrayBuffer ? value as Uint8Array<ArrayBuffer> : new Uint8Array(value)
 }

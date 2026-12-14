@@ -86,7 +86,7 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
             } else if (type == "webgpu") {
                 this.context = this.canvas.getContext("webgpu") as GPUCanvasContext | null
             } else if (type == "2d") {
-                this.context = this.canvas.getContext("2d", options) as (CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D) | null
+                this.context = this.canvas.getContext("2d", { ...options, alpha: false }) as (CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D) | null
             }
 
             if (!this.context) {
@@ -126,8 +126,8 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
     }
     setCanvasSize(width: number, height: number): void {
         if (this.canvas && !this.isTransferred) {
-            this.canvas.width = width
-            this.canvas.height = height
+            if (this.canvas.width != width) this.canvas.width = width
+            if (this.canvas.height != height) this.canvas.height = height
         }
     }
 

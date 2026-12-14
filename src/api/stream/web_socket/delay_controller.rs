@@ -27,8 +27,10 @@ pub struct DelayController {
     current_ping: u64,
     /// marks the start of the pings
     pings: HashMap<u64, Instant>,
+    oldest_ping: Option<Instant>,
     /// recent rtts
     rtts: VecDeque<(Instant, Duration)>,
+    base_rtt: Option<Duration>,
 }
 
 impl DelayController {
@@ -44,6 +46,7 @@ impl DelayController {
 
     pub fn on_ping_sent(&mut self, id: u64, time: Instant) {
         self.pings.insert(id, time);
+        self.oldest_ping = Some(self.oldest_ping.map_or(time, |oldest| oldest.min(time)));
         trace!(id = %id, "sending ping with id");
     }
     pub fn on_pong_receive(&mut self, bytes: &[u8], time: Instant) {
@@ -60,6 +63,9 @@ impl DelayController {
             return;
         };
 
+        if self.oldest_ping == Some(ping_send) {
+            self.oldest_ping = self.pings.values().copied().min();
+        }
         let Some(elapsed) = time.checked_duration_since(ping_send) else {
             warn!("received pong timestamp precedes ping timestamp");
             return;
@@ -67,6 +73,7 @@ impl DelayController {
         trace!(%id, send = ?ping_send, elapsed = ?elapsed, "received ping");
 
         self.rtts.push_back((time, elapsed));
+        self.base_rtt = Some(self.base_rtt.map_or(elapsed, |base| base.min(elapsed)));
     }
 
     pub fn update(&mut self, now: Instant) {
@@ -82,6 +89,8 @@ impl DelayController {
             retain
         });
 
+        self.oldest_ping = self.pings.values().copied().min();
+
         // Keep only latency samples within the rolling window.
         while self.rtts.front().is_some_and(|&(received, _)| {
             now.checked_duration_since(received)
@@ -89,6 +98,7 @@ impl DelayController {
         }) {
             self.rtts.pop_front();
         }
+        self.base_rtt = self.rtts.iter().map(|(_, rtt)| *rtt).min();
     }
 
     pub fn delay_state(&self, now: Instant) -> DelayState {
@@ -106,7 +116,7 @@ impl DelayController {
     /// How much longer than the lowest round trip in the window the current round trip is.
     /// This is the time data waits in queues on the way to the client.
     pub fn queue_delay(&self, now: Instant) -> Duration {
-        let base = self.base_rtt().unwrap_or_default();
+        let base = self.base_rtt.unwrap_or_default();
 
         // A ping that has not been answered yet is at least as late as it is old,
         // so a growing backlog is noticed before its pong arrives.
@@ -121,10 +131,8 @@ impl DelayController {
     }
 
     fn oldest_unanswered(&self, now: Instant) -> Duration {
-        self.pings
-            .values()
-            .filter_map(|sent| now.checked_duration_since(*sent))
-            .max()
+        self.oldest_ping
+            .and_then(|sent| now.checked_duration_since(sent))
             .unwrap_or_default()
     }
 
@@ -132,15 +140,12 @@ impl DelayController {
         self.rtts.back().map(|(_, rtt)| *rtt).unwrap_or_default()
     }
 
-    fn base_rtt(&self) -> Option<Duration> {
-        self.rtts.iter().map(|(_, rtt)| *rtt).min()
-    }
-
     /// Takes the latest round trip as the new base round trip. Used when the round trip stays high
     /// although nothing is queued anymore, which means the latency of the link itself changed.
     pub fn rebase(&mut self) {
         let len = self.rtts.len();
         self.rtts.drain(..len.saturating_sub(1));
+        self.base_rtt = self.rtts.back().map(|(_, rtt)| *rtt);
     }
 }
 
@@ -188,6 +193,18 @@ mod tests {
         ));
         assert!(controller.is_stalled(now + Duration::from_millis(600)));
         assert!(!controller.is_stalled(now + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn expired_minimum_rtt_is_replaced() {
+        let mut controller = DelayController::default();
+        let start = Instant::now();
+        sample(&mut controller, start, 20);
+        let now = sample(&mut controller, start + Duration::from_secs(9), 200);
+        assert_eq!(controller.queue_delay(now), Duration::from_millis(180));
+        let later = start + Duration::from_secs(11);
+        controller.update(later);
+        assert_eq!(controller.queue_delay(later), Duration::ZERO);
     }
 
     #[test]

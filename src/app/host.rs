@@ -1,6 +1,9 @@
 use std::{
     fmt::{Debug, Formatter},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
 };
 
 use actix_web::web::Bytes;
@@ -9,11 +12,23 @@ use moonlight_common::{
     error::Error as MoonlightError,
     high::tokio::{MoonlightHost, broadcast_magic_packet},
     http::{
-        ClientIdentifier, ClientSecret, ServerIdentifier,
+        ClientInfo,
+        app_list::{AppListEndpoint, AppListRequest},
+        box_art::{AppBoxArtEndpoint, AppBoxArtRequest},
+        cancel::{CancelEndpoint, CancelRequest},
+        client::async_client::RequestClient as _,
+        launch::{ClientStreamRequest, LaunchEndpoint},
         pair::{PairPin, PairingCryptoBackend},
-        server_info::ServerInfoResponse,
+        resume::ResumeEndpoint,
+        server_info::{ServerInfoEndpoint, ServerInfoRequest, ServerInfoResponse},
+    },
+    stream::{
+        AesIv, AesKey, MoonlightStreamConfig, MoonlightStreamSettings, SunshineEncryption,
+        proto::MoonlightStreamSetup,
     },
 };
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     api::bindings::{self, DetailedHost, HostState, PairStatus, UndetailedHost},
@@ -59,6 +74,186 @@ impl From<App> for bindings::App {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct AppImage {
+    pub bytes: Bytes,
+    pub etag: String,
+}
+
+pub(crate) struct HostClient {
+    address: String,
+    http_port: u16,
+    https_port: AtomicU16,
+    port_discovery: Mutex<()>,
+    client_id: String,
+    client: RequestClient,
+    paired: bool,
+    apps: RwLock<Vec<moonlight_common::App>>,
+    launch_lock: Mutex<()>,
+}
+
+impl HostClient {
+    fn new(host: StorageHost, client_id: String) -> Result<Self, MoonlightError> {
+        let paired = host.pair_info.is_some();
+        let client = match host.pair_info {
+            Some(pair) => RequestClient::with_certificates(
+                &pair.client_private_key,
+                &pair.client_certificate,
+                &pair.server_certificate,
+            )?,
+            None => RequestClient::with_defaults()?,
+        };
+        Ok(Self {
+            address: host.address,
+            http_port: host.http_port,
+            https_port: AtomicU16::new(0),
+            port_discovery: Mutex::default(),
+            client_id,
+            client,
+            paired,
+            apps: RwLock::default(),
+            launch_lock: Mutex::default(),
+        })
+    }
+
+    fn client_info(&self) -> ClientInfo {
+        ClientInfo {
+            unique_id: self.client_id.clone(),
+            uuid: uuid::Uuid::new_v4(),
+        }
+    }
+
+    fn endpoint_address(&self, port: u16) -> String {
+        if self.address.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{}]:{port}", self.address)
+        } else {
+            format!("{}:{port}", self.address)
+        }
+    }
+
+    async fn http_server_info(&self) -> Result<ServerInfoResponse, MoonlightError> {
+        self.client
+            .send_http::<ServerInfoEndpoint>(
+                self.client_info(),
+                &self.endpoint_address(self.http_port),
+                &ServerInfoRequest {},
+            )
+            .await
+    }
+
+    async fn https_address(&self) -> Result<String, MoonlightError> {
+        if !self.paired {
+            return Err(MoonlightError::Unauthenticated);
+        }
+        let mut port = self.https_port.load(Ordering::Relaxed);
+        if port == 0 {
+            let _discover = self.port_discovery.lock().await;
+            port = self.https_port.load(Ordering::Relaxed);
+            if port == 0 {
+                port = self.http_server_info().await?.https_port;
+                self.https_port.store(port, Ordering::Relaxed);
+            }
+        }
+        Ok(self.endpoint_address(port))
+    }
+
+    async fn with_https<T>(
+        &self,
+        request: impl AsyncFnOnce(&RequestClient, ClientInfo, &str) -> Result<T, MoonlightError>,
+    ) -> Result<T, MoonlightError> {
+        let address = self.https_address().await?;
+        let result = request(&self.client, self.client_info(), &address).await;
+        // Discover the port again on the next request if Sunshine moved or went offline.
+        if matches!(
+            result,
+            Err(MoonlightError::ConnectionFailed | MoonlightError::ConnectionTimeout)
+        ) {
+            self.https_port.store(0, Ordering::Relaxed);
+        }
+        result
+    }
+
+    async fn server_info(&self) -> Result<ServerInfoResponse, MoonlightError> {
+        if !self.paired {
+            return self.http_server_info().await;
+        }
+        self.with_https(async |client, info, address| {
+            client
+                .send_https::<ServerInfoEndpoint>(info, address, &ServerInfoRequest {})
+                .await
+        })
+        .await
+    }
+
+    pub async fn start_stream(
+        &self,
+        app_id: AppId,
+        settings: &mut MoonlightStreamSettings,
+        aes_key: AesKey,
+        aes_iv: AesIv,
+    ) -> Result<(MoonlightStreamConfig, Option<String>), AppError> {
+        if !self.paired {
+            return Err(AppError::HostNotPaired);
+        }
+        let _launch = self.launch_lock.lock().await;
+        let info = self.server_info().await?;
+        settings.adjust_for_server(
+            info.app_version,
+            &info.gfe_version,
+            info.server_codec_mode_support,
+        )?;
+        let address = self.https_address().await?;
+        let request = ClientStreamRequest {
+            app_id: app_id.into(),
+            mode_width: settings.width,
+            mode_height: settings.height,
+            mode_fps: settings.fps,
+            hdr: settings.hdr,
+            sops: settings.sops,
+            surround_audio_info: settings.audio_config,
+            local_audio_play_mode: settings.local_audio_play_mode,
+            gamepads_attached_mask: settings.gamepads_attached.bits() as i32,
+            gamepads_persist_after_disconnect: settings.gamepads_persist_after_disconnect,
+            ri_key: aes_key,
+            ri_key_id: aes_iv,
+            core_version: None,
+            additional_query_parameters: MoonlightStreamSetup::launch_query_parameters()
+                .to_string(),
+        };
+        let rtsp_session_url = if info.current_game == 0 {
+            self.client
+                .send_https::<LaunchEndpoint>(self.client_info(), &address, &request)
+                .await?
+                .rtsp_session_url
+        } else {
+            self.client
+                .send_https::<ResumeEndpoint>(self.client_info(), &address, &request)
+                .await?
+                .rtsp_session_url
+        };
+        let title = self
+            .apps
+            .read()
+            .await
+            .iter()
+            .find(|app| app.id.0 == app_id.0)
+            .map(|app| app.title.clone());
+        Ok((
+            MoonlightStreamConfig {
+                address: self.address.clone(),
+                gfe_version: Some(info.gfe_version),
+                server_codec_mode_support: info.server_codec_mode_support,
+                rtsp_session_url,
+                encryption: SunshineEncryption { aes_key, aes_iv },
+                version: info.app_version,
+                apollo_permissions: info.apollo_permissions,
+                foundation_enable_mic: settings.enable_mic && info.app_version.is_foundation(),
+            },
+            title,
+        ))
+    }
+}
+
 pub struct Host {
     pub(super) app: AppRef,
     pub(super) id: HostId,
@@ -75,8 +270,16 @@ impl Debug for Host {
 impl Host {
     pub async fn modify(&mut self, modify: StorageHostModify) -> Result<(), AppError> {
         let app = self.app.access()?;
+        let mut clients = app.host_clients.lock().await;
+        app.storage.modify_host(self.id, modify).await?;
+        clients.remove(&self.id);
+        app.app_image_cache
+            .write()
+            .await
+            .retain(|(id, _), _| *id != self.id);
         self.cache_storage = None;
-        app.storage.modify_host(self.id, modify).await
+        self.cache_host_info = None;
+        Ok(())
     }
 
     async fn storage_host(&self, app: &AppInner) -> Result<StorageHost, AppError> {
@@ -86,33 +289,19 @@ impl Host {
         app.storage.get_host(self.id).await
     }
 
-    async fn use_request_client<R>(
-        &mut self,
-        app: &AppInner,
-        f: impl AsyncFnOnce(&mut Self, &Arc<MoonlightHost<RequestClient>>) -> R,
-    ) -> Result<R, AppError> {
-        let host_data = self.storage_host(app).await?;
-        let client_id = app.storage.client_unique_id().await?;
-        let host = MoonlightHost::<RequestClient>::new(
-            host_data.address.clone(),
-            host_data.http_port,
-            Some(client_id),
-        )?;
-        if let Some(pair_info) = host_data.pair_info {
-            host.set_identity(
-                ClientIdentifier::from_pem(pair_info.client_certificate),
-                ClientSecret::from_pem(pair_info.client_private_key),
-                ServerIdentifier::from_pem(pair_info.server_certificate),
-            )
-            .await?;
-        }
-        Ok(f(self, &Arc::new(host)).await)
-    }
-
-    pub async fn use_host(&mut self) -> Result<Arc<MoonlightHost<RequestClient>>, AppError> {
+    pub(crate) async fn use_host(&self) -> Result<Arc<HostClient>, AppError> {
         let app = self.app.access()?;
-        self.use_request_client(&app, async |_this, client| client.clone())
-            .await
+        let mut clients = app.host_clients.lock().await;
+        if let Some(client) = clients.get(&self.id) {
+            return Ok(client.clone());
+        }
+        let host = app.storage.get_host(self.id).await?;
+        let client = Arc::new(HostClient::new(
+            host,
+            app.storage.client_unique_id().await?,
+        )?);
+        clients.insert(self.id, client.clone());
+        Ok(client)
     }
 
     fn is_offline<T>(&self, result: Result<T, MoonlightError>) -> Result<Option<T>, AppError> {
@@ -123,19 +312,13 @@ impl Host {
         }
     }
 
-    async fn host_info(&mut self, app: &AppInner) -> Result<Option<ServerInfoResponse>, AppError> {
+    async fn host_info(&mut self) -> Result<Option<ServerInfoResponse>, AppError> {
         if let Some(cache) = self.cache_host_info.as_ref() {
             return Ok(Some(cache.clone()));
         }
-        self.use_request_client(app, async |this, host| {
-            let info = match this.is_offline(host.server_info().await) {
-                Ok(Some(value)) => value,
-                err => return err,
-            };
-            this.cache_host_info = Some(info.clone());
-            Ok(Some(info))
-        })
-        .await?
+        let info = self.is_offline(self.use_host().await?.server_info().await)?;
+        self.cache_host_info.clone_from(&info);
+        Ok(info)
     }
 
     pub async fn undetailed_host_cached(&self) -> Result<UndetailedHost, AppError> {
@@ -154,8 +337,7 @@ impl Host {
     }
 
     pub async fn undetailed_host(&mut self) -> Result<UndetailedHost, AppError> {
-        let app = self.app.access()?;
-        match self.host_info(&app).await? {
+        match self.host_info().await? {
             Some(info) => Ok(UndetailedHost {
                 host_id: self.id.0,
                 name: info.host_name,
@@ -172,7 +354,7 @@ impl Host {
         let storage = self.storage_host(&app).await?;
         let allowed_users =
             matches!(user, AuthUser::Admin(_)).then(|| storage.allowed_users.clone());
-        match self.host_info(&app).await? {
+        match self.host_info().await? {
             Some(info) => Ok(DetailedHost {
                 host_id: self.id.0,
                 name: info.host_name,
@@ -220,41 +402,41 @@ impl Host {
 
     pub async fn pair(&mut self, pin: PairPin) -> Result<(), AppError> {
         let app = self.app.access()?;
-        let info = self.host_info(&app).await?.ok_or(AppError::HostNotFound)?;
+        let info = self.host_info().await?.ok_or(AppError::HostNotFound)?;
         if info.paired {
             return Err(AppError::HostPaired);
         }
         let device_name = app.config.moonlight.pair_device_name.clone();
-        let modify = self
-            .use_request_client(&app, async |this, host| {
-                let (client_identifier, client_secret) =
-                    RustCryptoBackend.generate_client_identity()?;
-                host.pair(
-                    &client_identifier,
-                    &client_secret,
-                    device_name,
-                    pin,
-                    RustCryptoBackend,
-                )
-                .await?;
-                let info = host.server_info().await?;
-                this.cache_host_info = Some(info.clone());
-                let Some((_, _, server_identifier)) = host.identity().await else {
-                    unreachable!()
-                };
-                Ok::<_, AppError>(StorageHostModify {
-                    pair_info: Some(Some(StorageHostPairInfo {
-                        client_certificate: client_identifier.to_pem(),
-                        client_private_key: client_secret.to_pem(),
-                        server_certificate: server_identifier.to_pem(),
-                    })),
-                    cache_name: Some(info.host_name),
-                    cache_mac: Some(info.mac),
-                    ..Default::default()
-                })
-            })
-            .await??;
-        self.modify(modify).await
+        let storage = self.storage_host(&app).await?;
+        let host = MoonlightHost::<RequestClient>::new(
+            storage.address,
+            storage.http_port,
+            Some(app.storage.client_unique_id().await?),
+        )?;
+        let (client_identifier, client_secret) = RustCryptoBackend.generate_client_identity()?;
+        host.pair(
+            &client_identifier,
+            &client_secret,
+            device_name,
+            pin,
+            RustCryptoBackend,
+        )
+        .await?;
+        let info = host.server_info().await?;
+        let Some((_, _, server_identifier)) = host.identity().await else {
+            unreachable!()
+        };
+        self.modify(StorageHostModify {
+            pair_info: Some(Some(StorageHostPairInfo {
+                client_certificate: client_identifier.to_pem(),
+                client_private_key: client_secret.to_pem(),
+                server_certificate: server_identifier.to_pem(),
+            })),
+            cache_name: Some(info.host_name),
+            cache_mac: Some(info.mac),
+            ..Default::default()
+        })
+        .await
     }
 
     pub async fn wake(&self) -> Result<(), AppError> {
@@ -267,37 +449,71 @@ impl Host {
         Ok(())
     }
 
-    pub async fn list_apps(&mut self) -> Result<Vec<App>, AppError> {
-        let app = self.app.access()?;
-        self.use_request_client(&app, async |_this, host| {
-            Ok(host.app_list().await?.into_iter().map(App::from).collect())
-        })
-        .await?
+    pub async fn list_apps(&self) -> Result<Vec<App>, AppError> {
+        let host = self.use_host().await?;
+        let apps = host
+            .with_https(async |client, info, address| {
+                client
+                    .send_https::<AppListEndpoint>(info, address, &AppListRequest {})
+                    .await
+            })
+            .await?
+            .apps;
+        let response = apps.iter().cloned().map(App::from).collect();
+        *host.apps.write().await = apps;
+        Ok(response)
     }
 
-    pub async fn app_image(
-        &mut self,
+    pub(crate) async fn app_image(
+        &self,
         app_id: AppId,
         force_refresh: bool,
-    ) -> Result<Bytes, AppError> {
+    ) -> Result<AppImage, AppError> {
         let app = self.app.access()?;
         let key = (self.id, app_id);
         if !force_refresh && let Some(image) = app.app_image_cache.read().await.get(&key) {
             return Ok(image.clone());
         }
-        let image = self
-            .use_request_client(&app, async |_this, host| {
-                Ok::<_, AppError>(host.request_app_image(app_id.into()).await?)
+        let host = self.use_host().await?;
+        let bytes = host
+            .with_https(async |client, info, address| {
+                client
+                    .send_https_with_bytes::<AppBoxArtEndpoint>(
+                        info,
+                        address,
+                        &AppBoxArtRequest {
+                            app_id: app_id.into(),
+                            asset_type: 2,
+                            asset_idx: 0,
+                        },
+                    )
+                    .await
             })
-            .await??;
-        let image = Bytes::from_owner(image);
-        app.app_image_cache.write().await.insert(key, image.clone());
+            .await?;
+        let image = AppImage {
+            etag: format!("\"{:x}\"", Sha256::digest(&bytes)),
+            bytes: Bytes::from_owner(bytes),
+        };
+        let clients = app.host_clients.lock().await;
+        if clients
+            .get(&self.id)
+            .is_some_and(|current| Arc::ptr_eq(current, &host))
+        {
+            app.app_image_cache.write().await.insert(key, image.clone());
+        }
         Ok(image)
     }
 
-    pub async fn cancel_app(&mut self) -> Result<bool, AppError> {
-        let app = self.app.access()?;
-        self.use_request_client(&app, async |_this, host| Ok(host.cancel().await?))
-            .await?
+    pub async fn cancel_app(&self) -> Result<bool, AppError> {
+        let host = self.use_host().await?;
+        let _launch = host.launch_lock.lock().await;
+        let response = host
+            .with_https(async |client, info, address| {
+                client
+                    .send_https::<CancelEndpoint>(info, address, &CancelRequest {})
+                    .await
+            })
+            .await?;
+        Ok(response.cancelled && host.server_info().await?.current_game == 0)
     }
 }

@@ -11,16 +11,18 @@ use std::sync::Arc;
 
 use crate::{
     api::bindings::{WebSocketStreamRequest, WebSocketStreamResponse},
-    app::{App, AppError, auth::AuthUser, host::HostId},
+    app::{
+        App, AppError,
+        auth::AuthUser,
+        host::{AppId, HostId},
+    },
 };
 use moonlight_common::{
-    AppId,
     crypto::rustcrypto::RustCryptoBackend,
     stream::{
         AesIv, AesKey, EncryptionFlags, MoonlightStreamSettings, StreamingConfig,
         audio::AudioConfig,
         control::ActiveGamepads,
-        proto::MoonlightStreamSetup,
         tokio::MoonlightStream,
         video::{ColorRange, ColorSpace, VideoCapabilities, VideoFormats},
     },
@@ -32,20 +34,12 @@ pub async fn start_moonlight_stream(
     user: &AuthUser,
     request: &WebSocketStreamRequest,
 ) -> Result<(MoonlightStream, WebSocketStreamResponse), AppError> {
-    let host_id = HostId(request.host_id);
-    let mut host = app.host(user, host_id).await?;
-    let host = host.use_host().await?;
-
-    if !host.is_paired().await.map_err(AppError::from)? {
-        return Err(AppError::HostNotPaired);
-    }
-
+    let host = app
+        .host(user, HostId(request.host_id))
+        .await?
+        .use_host()
+        .await?;
     let app_id = AppId(request.app_id);
-    let apps = host.app_list().await?;
-    let app_name = apps
-        .into_iter()
-        .find(|app| app.id == app_id)
-        .map(|app| app.title);
 
     let mut settings = MoonlightStreamSettings {
         width: request.width,
@@ -54,7 +48,7 @@ pub async fn start_moonlight_stream(
         fps_x100: request.fps * 100,
         bitrate: request.bitrate,
         packet_size: PACKET_SIZE,
-        encryption_flags: EncryptionFlags::AUDIO | EncryptionFlags::FOUNDATION_MICROPHONE,
+        encryption_flags: host_encryption_flags(app),
         streaming_remotely: StreamingConfig::Auto,
         sops: true,
         hdr: request.hdr,
@@ -68,24 +62,12 @@ pub async fn start_moonlight_stream(
         enable_mic: false,
     };
 
-    let server_version = host.version().await?;
-    let gfe_version = host.gfe_version().await?;
-    let server_codec_mode_support = host.server_codec_mode_support().await?;
-    settings.adjust_for_server(server_version, &gfe_version, server_codec_mode_support)?;
-
     let aes_key = AesKey::new_random(&RustCryptoBackend)?;
     let aes_iv = AesIv::new_random(&RustCryptoBackend)?;
-    info!(settings = ?settings, "starting stream");
-
-    let config = host
-        .start_stream(
-            app_id,
-            &settings,
-            aes_key,
-            aes_iv,
-            MoonlightStreamSetup::launch_query_parameters(),
-        )
+    let (config, app_name) = host
+        .start_stream(app_id, &mut settings, aes_key, aes_iv)
         .await?;
+    info!(settings = ?settings, "starting stream");
     info!(config = ?config, "connecting to host");
     let stream = MoonlightStream::connect(
         config,
@@ -111,7 +93,15 @@ pub async fn start_moonlight_stream(
 }
 pub mod webrtc;
 
-const PACKET_SIZE: u32 = 1024;
+fn host_encryption_flags(app: &App) -> EncryptionFlags {
+    if app.config().moonlight.audio_encryption {
+        EncryptionFlags::AUDIO
+    } else {
+        EncryptionFlags::empty()
+    }
+}
+
+const PACKET_SIZE: u32 = 1392;
 
 fn server_version() -> ServerVersion {
     ServerVersion::new(7, 0, 0, 0)

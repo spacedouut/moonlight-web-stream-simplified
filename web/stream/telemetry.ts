@@ -39,34 +39,45 @@ export type RollingSummary = {
 }
 
 export class RollingStat {
-    private times: number[] = []
-    private values: number[] = []
+    private readonly times = new Float64Array(MAX_SAMPLES)
+    private readonly values = new Float64Array(MAX_SAMPLES)
+    private start = 0
+    private count = 0
 
     push(value: number, now = performance.now()) {
-        if (!Number.isFinite(value)) {
-            return
-        }
-        this.times.push(now)
-        this.values.push(value)
+        if (!Number.isFinite(value)) return
         this.trim(now)
+        const index = (this.start + this.count) % MAX_SAMPLES
+        this.times[index] = now
+        this.values[index] = value
+        if (this.count == MAX_SAMPLES) {
+            this.start = (this.start + 1) % MAX_SAMPLES
+        } else {
+            this.count++
+        }
     }
 
     private trim(now: number) {
-        let drop = 0
-        while (drop < this.times.length && (now - this.times[drop] > WINDOW_MS || this.times.length - drop > MAX_SAMPLES)) {
-            drop++
+        while (this.count > 0 && now - this.times[this.start] > WINDOW_MS) {
+            this.start = (this.start + 1) % MAX_SAMPLES
+            this.count--
         }
-        if (drop > 0) {
-            this.times.splice(0, drop)
-            this.values.splice(0, drop)
+    }
+
+    last(windowMs = 5000, now = performance.now()): number | undefined {
+        const index = (this.start + this.count + MAX_SAMPLES - 1) % MAX_SAMPLES
+        if (this.count > 0 && now - this.times[index] <= Math.min(windowMs, WINDOW_MS)) {
+            return this.values[index]
         }
     }
 
     summary(windowMs = 5000, now = performance.now()): RollingSummary | null {
         this.trim(now)
         const values: number[] = []
-        for (let i = this.times.length - 1; i >= 0 && now - this.times[i] <= windowMs; i--) {
-            values.push(this.values[i])
+        for (let i = this.count - 1; i >= 0; i--) {
+            const index = (this.start + i) % MAX_SAMPLES
+            if (now - this.times[index] > windowMs) break
+            values.push(this.values[index])
         }
         if (values.length == 0) {
             return null
@@ -90,18 +101,17 @@ export class RollingStat {
     /** Samples inside the window, oldest first, as [msAgo, value]. */
     series(windowMs = WINDOW_MS, now = performance.now()): Array<[number, number]> {
         const out: Array<[number, number]> = []
-        for (let i = 0; i < this.times.length; i++) {
-            const age = now - this.times[i]
-            if (age <= windowMs) {
-                out.push([age, this.values[i]])
-            }
+        for (let i = 0; i < this.count; i++) {
+            const index = (this.start + i) % MAX_SAMPLES
+            const age = now - this.times[index]
+            if (age <= windowMs) out.push([age, this.values[index]])
         }
         return out
     }
 
     clear() {
-        this.times = []
-        this.values = []
+        this.start = 0
+        this.count = 0
     }
 }
 
@@ -532,7 +542,7 @@ export class StreamTelemetry {
         if (record.relaySentAt != null) {
             const total = at - record.relaySentAt
                 + (record.hostLatencyMs ?? 0)
-                + (this.stage("hostToRelay").summary()?.last ?? 0)
+                + (this.stage("hostToRelay").last() ?? 0)
             this.stage("total").push(total, at)
             if (total > 150) {
                 this.counters.lateFrames++

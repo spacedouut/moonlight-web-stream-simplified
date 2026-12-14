@@ -64,6 +64,9 @@ export interface PcmAudioPlayer extends Pipe {
 export interface NodeAudioPlayer extends Pipe {
     // static readonly type = "audionode"
 
+    setup(setup: AudioPlayerSetup): void | Promise<void>
+    cleanup(): void
+    onUserInteraction(): void
     setSource(source: AudioNode): void
 
     getAudioContext(): AudioContext

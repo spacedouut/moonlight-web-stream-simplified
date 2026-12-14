@@ -133,7 +133,6 @@ export class CanvasFrameDrawPipe extends BaseCanvasFrameDrawPipe implements Fram
         const h = frame.displayHeight
         this.base.setCanvasSize(w, h)
 
-        context.clearRect(0, 0, w, h)
         context.drawImage(frame, 0, 0, w, h)
 
         this.base.commitFrame()
@@ -189,7 +188,6 @@ export class CanvasRgbaFrameDrawPipe extends BaseCanvasFrameDrawPipe implements 
         const h = frame.height
         this.base.setCanvasSize(w, h)
 
-        context.clearRect(0, 0, w, h)
         context.putImageData(frame, 0, 0)
 
         this.base.commitFrame()

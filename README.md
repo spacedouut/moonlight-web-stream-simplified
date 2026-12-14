@@ -407,6 +407,12 @@ Environment Variable: `WEBRTC_PORT_RANGE=40000:40010`
 }
 ```
 
+### Stream protection settings
+
+Set `webrtc.flex_fec` to `false` to disable the relay’s WebRTC video repair packets on low-loss links. WebRTC retransmissions remain enabled.
+
+Set `moonlight.audio_encryption` to `false` to let Sunshine send unencrypted audio on a trusted host network. The relay still honors encryption requested by the host. Both settings default to `true`.
+
 ### WebRTC Ice Servers
 A list of ice servers for webrtc to use.
 
