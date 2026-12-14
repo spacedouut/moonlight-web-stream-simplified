@@ -15,6 +15,7 @@
 //! resets them, drops frames until the next keyframe and requests one.
 
 use std::{
+    net::{SocketAddr, UdpSocket},
     sync::{Arc, RwLock as StdRwLock},
     time::{Duration, Instant},
 };
@@ -23,7 +24,7 @@ use actix_web::{
     get,
     web::{Data, Json},
 };
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use moonlight_common::stream::{
     proto::{
@@ -43,7 +44,9 @@ use rustls::{
     sign::CertifiedKey,
 };
 use sha2::{Digest, Sha256};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
+    io::{AsyncRead, AsyncReadExt},
     select,
     sync::mpsc::{self, Sender, error::TrySendError},
     time::{interval, timeout},
@@ -273,28 +276,102 @@ impl ResolvesServerCert for AutoCertificateResolver {
 }
 
 const MAX_FRAME: usize = 1 << 20;
+const FRAME_READER_INITIAL_CAPACITY: usize = 4096;
+const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const QUIC_SEND_WINDOW: u64 = 2 * 1024 * 1024;
+const QUIC_DATAGRAM_SEND_BUFFER_SIZE: usize = 64 * 1024;
+const UDP_SOCKET_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 
-async fn read_frame(stream: &mut wtransport::RecvStream) -> Result<Option<Bytes>, AppError> {
-    let mut header = [0; 4];
-    stream
-        .read_exact(&mut header[..1])
-        .await
-        .map_err(|_| AppError::StreamClosed)?;
-    timeout(Duration::from_secs(5), stream.read_exact(&mut header[1..]))
-        .await
-        .map_err(|_| AppError::StreamClosed)?
-        .map_err(|_| AppError::StreamClosed)?;
-    let len = u32::from_be_bytes(header) as usize;
-    if len > MAX_FRAME {
-        warn!(length = len, "web transport frame exceeds maximum size");
-        return Err(AppError::StreamClosed);
+/// Buffered length-prefixed frame reader for the WebTransport message stream.
+///
+/// Coalesced input packets (e.g. high-rate mouse moves arriving in a single
+/// QUIC STREAM frame) are parsed directly out of `buf` without extra reads,
+/// timer registrations, or per-frame heap allocations.
+struct FrameReader {
+    buf: BytesMut,
+}
+
+impl FrameReader {
+    fn new() -> Self {
+        Self {
+            buf: BytesMut::with_capacity(FRAME_READER_INITIAL_CAPACITY),
+        }
     }
-    let mut body = vec![0; len];
-    timeout(Duration::from_secs(5), stream.read_exact(&mut body))
-        .await
-        .map_err(|_| AppError::StreamClosed)?
-        .map_err(|_| AppError::StreamClosed)?;
-    Ok(Some(Bytes::from(body)))
+
+    async fn read_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut R,
+    ) -> Result<Option<Bytes>, AppError> {
+        loop {
+            if self.buf.len() >= 4 {
+                let len =
+                    u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
+                        as usize;
+                if len > MAX_FRAME {
+                    warn!(length = len, "web transport frame exceeds maximum size");
+                    return Err(AppError::StreamClosed);
+                }
+                let total = 4 + len;
+                if self.buf.len() >= total {
+                    self.buf.advance(4);
+                    return Ok(Some(self.buf.split_to(len).freeze()));
+                }
+                self.buf.reserve(total - self.buf.len());
+            } else if self.buf.capacity() - self.buf.len() < FRAME_READER_INITIAL_CAPACITY {
+                self.buf.reserve(FRAME_READER_INITIAL_CAPACITY);
+            }
+
+            let read = if self.buf.is_empty() {
+                stream
+                    .read_buf(&mut self.buf)
+                    .await
+                    .map_err(|_| AppError::StreamClosed)?
+            } else {
+                timeout(PARTIAL_FRAME_TIMEOUT, stream.read_buf(&mut self.buf))
+                    .await
+                    .map_err(|_| AppError::StreamClosed)?
+                    .map_err(|_| AppError::StreamClosed)?
+            };
+            if read == 0 {
+                return if self.buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(AppError::StreamClosed)
+                };
+            }
+        }
+    }
+}
+
+fn build_transport_config() -> wtransport::quinn::TransportConfig {
+    let mut transport = wtransport::quinn::TransportConfig::default();
+    // BBR paces to bottleneck bandwidth and min-RTT instead of filling router
+    // queues until packet loss like CUBIC.
+    transport.congestion_controller_factory(Arc::new(
+        wtransport::quinn::congestion::BbrConfig::default(),
+    ));
+    // Drain earlier equal-priority video streams to completion instead of
+    // round-robin interleaving packets across concurrent frames.
+    transport.send_fairness(false);
+    // Bound QUIC-level send buffering for real-time video and stale datagrams.
+    transport.send_window(QUIC_SEND_WINDOW);
+    transport.datagram_send_buffer_size(QUIC_DATAGRAM_SEND_BUFFER_SIZE);
+    transport.keep_alive_interval(Some(Duration::from_secs(3)));
+    transport
+}
+
+fn bind_udp_socket(bind_address: SocketAddr) -> std::io::Result<UdpSocket> {
+    let domain = match bind_address {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    // Best-effort larger UDP buffers to absorb large keyframe bursts without
+    // kernel-side drops (the OS may clamp to net.core.{r,w}mem_max).
+    let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER_SIZE);
+    let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER_SIZE);
+    socket.bind(&bind_address.into())?;
+    Ok(UdpSocket::from(socket))
 }
 
 pub fn spawn_web_transport_server(
@@ -305,10 +382,10 @@ pub fn spawn_web_transport_server(
 ) -> anyhow::Result<()> {
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let path = format!("{url_path_prefix}/api/host/stream/web_transport");
+    let socket = bind_udp_socket(cfg.bind_address)?;
     let server_config = wtransport::ServerConfig::builder()
-        .with_bind_address(cfg.bind_address)
-        .with_custom_tls(tls)
-        .keep_alive_interval(Some(Duration::from_secs(3)))
+        .with_bind_socket(socket)
+        .with_custom_tls_and_transport(tls, build_transport_config())
         .build();
     let endpoint = Endpoint::server(server_config)?;
     info!(
@@ -388,7 +465,9 @@ async fn handle_session(
             .map_err(|_| AppError::StreamClosed)?
             .map_err(|_| AppError::StreamClosed)?;
     message_send.set_priority(MESSAGE_STREAM_PRIORITY);
-    let request = read_frame(&mut message_recv)
+    let mut frame_reader = FrameReader::new();
+    let request = frame_reader
+        .read_frame(&mut message_recv)
         .await?
         .ok_or(AppError::StreamClosed)?;
     if request.first() != Some(&0) {
@@ -422,17 +501,19 @@ async fn handle_session(
     let (sender, mut sender_rx) = mpsc::channel::<Outgoing>(512);
     tokio::spawn(
         async move {
+            let mut header_buf = BytesMut::with_capacity(256);
             while let Some(outgoing) = sender_rx.recv().await {
                 let (kind, bytes) = match outgoing {
                     Outgoing::Message(bytes) => (0, bytes),
                     Outgoing::Binary(bytes) => (1, bytes),
                 };
-                let mut header = [0; 5];
-                header[..4].copy_from_slice(&((bytes.len() + 1) as u32).to_be_bytes());
-                header[4] = kind;
+                header_buf.reserve(5);
+                header_buf.extend_from_slice(&((bytes.len() + 1) as u32).to_be_bytes());
+                header_buf.extend_from_slice(&[kind]);
+                let header = header_buf.split().freeze();
                 if message_send
                     .quic_stream_mut()
-                    .write_all_chunks(&mut [Bytes::copy_from_slice(&header), bytes])
+                    .write_all_chunks(&mut [header, bytes])
                     .await
                     .is_err()
                 {
@@ -450,7 +531,7 @@ async fn handle_session(
     let reader_tx = incoming_tx.clone();
     tokio::spawn(async move {
         loop {
-            match read_frame(&mut message_recv).await {
+            match frame_reader.read_frame(&mut message_recv).await {
                 Ok(Some(frame)) => {
                     let Some((kind, payload)) = frame.split_first() else {
                         warn!("received empty web transport frame");
@@ -755,5 +836,69 @@ fn send_message(sender: &Sender<Outgoing>, message: WebSocketClientboundMessage)
     } else {
         warn!("failed to serialize web transport message");
         false
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    fn encode_frame(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn frame_reader_parses_coalesced_and_split_frames() {
+        let (mut writer, mut reader_stream) = tokio::io::duplex(1024);
+        let mut reader = FrameReader::new();
+
+        // Coalesced frames in a single write
+        let mut batch = encode_frame(b"\x01hello");
+        batch.extend_from_slice(&encode_frame(b"\x00world"));
+        writer.write_all(&batch).await.unwrap();
+
+        assert_eq!(
+            reader.read_frame(&mut reader_stream).await.unwrap(),
+            Some(Bytes::from_static(b"\x01hello"))
+        );
+        assert_eq!(
+            reader.read_frame(&mut reader_stream).await.unwrap(),
+            Some(Bytes::from_static(b"\x00world"))
+        );
+
+        // Split across header and body writes
+        let split = encode_frame(b"\x01abcdef");
+        let write_task = tokio::spawn(async move {
+            writer.write_all(&split[..2]).await.unwrap();
+            tokio::task::yield_now().await;
+            writer.write_all(&split[2..6]).await.unwrap();
+            tokio::task::yield_now().await;
+            writer.write_all(&split[6..]).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+
+        assert_eq!(
+            reader.read_frame(&mut reader_stream).await.unwrap(),
+            Some(Bytes::from_static(b"\x01abcdef"))
+        );
+        assert_eq!(reader.read_frame(&mut reader_stream).await.unwrap(), None);
+        write_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn frame_reader_rejects_oversized_and_truncated_frames() {
+        let oversized_bytes = ((MAX_FRAME + 1) as u32).to_be_bytes();
+        let mut oversized = oversized_bytes.as_slice();
+        let mut reader = FrameReader::new();
+        assert!(reader.read_frame(&mut oversized).await.is_err());
+
+        let mut truncated: &[u8] = &[0, 0, 0, 10, 1, 2, 3];
+        let mut reader = FrameReader::new();
+        assert!(reader.read_frame(&mut truncated).await.is_err());
     }
 }
